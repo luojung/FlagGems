@@ -51,13 +51,15 @@ def _fill_scalar(input, value, out):
     return fill_scalar_func(input, value, out0=out)
 
 
-def _value_is_on_device(input, value):
+def _can_load_fill_value(input, value):
     if value.ndim != 0:
         raise RuntimeError(
             f"fill_ only supports 0-dimension value tensor but got tensor with {value.ndim} dimensions."
         )
-    # PrivateUse1 tensors do not report is_cuda even on Hygon.
-    return value.device == input.device
+    # PrivateUse1 tensors do not report is_cuda even on Hygon. Keep the
+    # scalar conversion path for mixed dtypes; the HCU compiler does not
+    # support every direct device conversion (for example FP64 to BF16).
+    return value.device == input.device and value.dtype == input.dtype
 
 
 def fill_scalar(input, value):
@@ -77,7 +79,7 @@ def fill_scalar_out(input, value, *, out=None):
 
 
 def fill_tensor(input, value):
-    if not _value_is_on_device(input, value):
+    if not _can_load_fill_value(input, value):
         return fill_scalar(input, value.item())
     logger.debug("GEMS_HYGON FILL")
     out = torch.empty_like(input)
@@ -89,7 +91,7 @@ def fill_tensor_out(input, value, *, out=None):
     logger.debug("GEMS_HYGON FILL_TENSOR_OUT")
     if out is None:
         return fill_tensor(input, value)
-    if not _value_is_on_device(input, value):
+    if not _can_load_fill_value(input, value):
         return fill_scalar_out(input, value.item(), out=out)
     with torch_device_fn.device(input.device):
         fill_tensor_func(input, value, out0=out)
@@ -97,7 +99,7 @@ def fill_tensor_out(input, value, *, out=None):
 
 
 def fill_tensor_(self, value):
-    if not _value_is_on_device(self, value):
+    if not _can_load_fill_value(self, value):
         return fill_scalar_(self, value.item())
     logger.debug("GEMS_HYGON FILL_TENSOR_")
     with torch_device_fn.device(self.device):
