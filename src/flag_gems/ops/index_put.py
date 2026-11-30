@@ -530,9 +530,8 @@ def index_put_(inp, indices, values, accumulate=False):
 
     tensor_indices = [indices[i] for i in tensor_pos]
     if len(tensor_indices) > 1:
-        broadcasted = torch.broadcast_tensors(*tensor_indices)
-        for i, pos in enumerate(tensor_pos):
-            indices[pos] = broadcasted[i]
+        broadcast_shape = torch.broadcast_shapes(*(idx.shape for idx in tensor_indices))
+        broadcast_indices(indices, broadcast_shape)
 
     # Step 3: Transpose
     is_contiguous = (tensor_pos[-1] - tensor_pos[0] + 1) == len(tensor_pos)
