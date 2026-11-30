@@ -235,11 +235,15 @@ def generate_index_put_kernel(
     code.writeline("):")
 
     with code.indent():
+        # Flatten the 2-D tile space into one grid axis. Several backends cap
+        # grid.x at 65535; each program walks the remaining tiles in strides.
         code.writeline("tiles0 = tl.cdiv(M, BLOCK_SIZE0)")
         code.writeline("tiles1 = tl.cdiv(N, BLOCK_SIZE1)")
         code.writeline("num_tiles = tiles0.to(tl.int64) * tiles1")
         code.writeline("first_tile = ext.program_id(axis=0).to(tl.int64)")
-        code.writeline("for tile in range(first_tile, num_tiles, tl.num_programs(0)):")
+        code.writeline(
+            "for tile in range(first_tile, num_tiles, ext.num_programs(axis=0)):"
+        )
         with code.indent():
             code.writeline("pid0 = tile // tiles1")
             code.writeline("pid1 = tile % tiles1")

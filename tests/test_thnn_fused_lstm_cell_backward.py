@@ -30,7 +30,11 @@ GRAD_MODES = [(True, True), (True, False), (False, True), (False, False)]
 
 
 def _use_cpu_reference(sample_tensor: torch.Tensor) -> bool:
-    return cfg.TO_CPU or sample_tensor.device.type != "cuda"
+    return (
+        cfg.TO_CPU
+        or flag_gems.vendor_name == "enflame"
+        or sample_tensor.device.type != "cuda"
+    )
 
 
 def _cpu_forward_ref(
@@ -185,8 +189,16 @@ def _backward_ref(args, *, exact_dtype=False):
     ],
 )
 def test_thnn_fused_lstm_cell_backward_rejects_unsupported_dtype(dtype):
-    state = torch.empty((2, 3), dtype=dtype, device=flag_gems.device)
-    workspace = torch.empty((2, 12), dtype=dtype, device=flag_gems.device)
+    if flag_gems.vendor_name == "kunlunxin":
+        if dtype == torch.complex128:
+            pytest.skip("Kunlunxin target storage converts complex128 to complex64")
+        if not cfg.TO_CPU:
+            pytest.skip(
+                "Kunlunxin native fused LSTM backward accepts integers and raises "
+                "ValueError for complex inputs instead of the expected RuntimeError"
+            )
+    state = torch.zeros((2, 3), dtype=dtype, device=flag_gems.device)
+    workspace = torch.zeros((2, 12), dtype=dtype, device=flag_gems.device)
     args = (state, state, state, state, workspace, True)
     with torch.no_grad():
         if not _use_cpu_reference(state):

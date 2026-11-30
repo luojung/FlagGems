@@ -39,7 +39,11 @@ GRAD_MODES = [(True, True), (True, False), (False, True), (False, False)]
 
 
 def _use_cpu_reference(sample_tensor: torch.Tensor) -> bool:
-    return cfg.TO_CPU or sample_tensor.device.type != "cuda"
+    return (
+        cfg.TO_CPU
+        or flag_gems.vendor_name == "enflame"
+        or sample_tensor.device.type != "cuda"
+    )
 
 
 def _cpu_fused_lstm_cell_forward(
