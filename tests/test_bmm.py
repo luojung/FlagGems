@@ -296,3 +296,16 @@ def test_bmm_empty_dimensions_reject_mismatch(a_shape, b_shape, message, use_out
             flag_gems.bmm_out(mat1, mat2, out=out)
         else:
             flag_gems.bmm(mat1, mat2)
+
+
+@pytest.mark.bmm
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP64 lowering")
+@pytest.mark.parametrize("k", [128, 9841])
+def test_bmm_fp64_broadcast_scalar(k):
+    dev = flag_gems.device
+    a = torch.ones((2, k, 3), device=dev, dtype=torch.float64).transpose(1, 2)
+    b = torch.tensor(1.25, device=dev, dtype=torch.float64).expand(2, k, 3)
+    assert b.stride() == (0, 0, 0)
+    actual = flag_gems.bmm(a, b).cpu()
+    expected = torch.full((2, 3, 3), 1.25 * k, dtype=torch.float64)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

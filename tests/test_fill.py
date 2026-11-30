@@ -339,3 +339,15 @@ def test_fill_sliced_view_tensor(shape, slc, dtype, value):
     flag_gems.fill_tensor_(x[slc], value_tensor)
 
     utils.gems_assert_equal(x, ref_x)
+
+
+@pytest.mark.fill_scalar_
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon scalar ABI")
+@pytest.mark.parametrize("value", [5.000001, -0.0, 1e-300])
+def test_fill_scalar_preserves_fp64_bits(value):
+    x = torch.empty((2, 3), dtype=torch.float64, device=flag_gems.device).t()
+    expected = torch.full((3, 2), value, dtype=torch.float64).view(torch.int64)
+    flag_gems.fill_scalar_(x, value)
+    torch.testing.assert_close(
+        x.cpu().contiguous().view(torch.int64), expected, rtol=0, atol=0
+    )
