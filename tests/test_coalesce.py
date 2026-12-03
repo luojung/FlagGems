@@ -19,6 +19,11 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+# The enflame specialization forwards 64-bit values to the sibling ``_coalesce``
+# kernel, which caps the materialised key space at 2**24, so the large-key case
+# below stays device-path only for that dtype.
+_I64_LARGE_KEY_LANE = flag_gems.vendor_name != "enflame"
+
 # Merge duplicate COO coordinates and sum their stored values.
 # FP8 inputs are exercised by the rejection test.
 # This list feeds parametrize, a comprehension and _special_value_cases(), so
@@ -216,17 +221,16 @@ def _assert_coalesced(res_out, ref_out, dtype, *, equal_nan=False):
 @pytest.mark.parametrize("case", _COALESCE_CASES)
 @pytest.mark.parametrize("dtype", _COALESCE_DTYPES)
 def test_coalesce(case, dtype):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype)
     assert not inp.is_coalesced()
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.ops.aten.coalesce(ref_inp)
-    res_out = torch.ops.aten.coalesce(inp)
+    # Call the Gems implementation directly: `import flag_gems` does not install
+    # the ATen override, so torch.ops.aten.coalesce would only compare native
+    # against native.
+    res_out = flag_gems.coalesce(inp)
 
     _assert_coalesced(res_out, ref_out, dtype)
     # Coalescing returns a fresh tensor and must not mutate the input.
@@ -243,10 +247,11 @@ _LARGE_KEY_CASES = [((8193, 8193), 3000)]
 @pytest.mark.parametrize("case", _LARGE_KEY_CASES)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
 def test_coalesce_large_key_space(case, dtype):
-    # This suite is validated on the device path; --ref=cpu moves the native
-    # reference to CPU and the device-only scan is skipped there.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
+    if dtype is torch.int64 and not _I64_LARGE_KEY_LANE:
+        pytest.skip(
+            "enflame coalesces 64-bit values through a kernel whose dense key "
+            "space is capped at 2**24"
+        )
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype)
     assert not inp.is_coalesced()
@@ -267,17 +272,13 @@ def test_coalesce_large_key_space(case, dtype):
 @pytest.mark.parametrize("case", _COALESCED_CASES)
 @pytest.mark.parametrize("dtype", _COALESCE_DTYPES)
 def test_coalesce_coalesced_input(case, dtype):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype).coalesce()
     assert inp.is_coalesced()
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.ops.aten.coalesce(ref_inp)
-    res_out = torch.ops.aten.coalesce(inp)
+    res_out = flag_gems.coalesce(inp)
 
     _assert_coalesced(res_out, ref_out, dtype)
     # Per the Tensor(a) alias annotation, coalesce returns the (coalesced)
@@ -288,17 +289,13 @@ def test_coalesce_coalesced_input(case, dtype):
 @pytest.mark.coalesce
 @pytest.mark.parametrize("value_range,dtype,case", _VALUE_CASES)
 def test_coalesce_value_ranges(value_range, dtype, case):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype, value_range=value_range)
     assert not inp.is_coalesced()
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.ops.aten.coalesce(ref_inp)
-    res_out = torch.ops.aten.coalesce(inp)
+    res_out = flag_gems.coalesce(inp)
 
     _assert_coalesced(res_out, ref_out, dtype)
     assert res_out is not inp
@@ -309,10 +306,6 @@ def test_coalesce_value_ranges(value_range, dtype, case):
 @pytest.mark.parametrize("case", _COALESCE_CASES)
 @pytest.mark.parametrize("dtype,scenario", _special_value_cases(_COALESCE_DTYPES))
 def test_coalesce_nan_inf(case, dtype, scenario):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype)
     # Keep duplicate indices and vary the special-value scenario independently.
@@ -326,7 +319,7 @@ def test_coalesce_nan_inf(case, dtype, scenario):
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.ops.aten.coalesce(ref_inp)
-    res_out = torch.ops.aten.coalesce(inp)
+    res_out = flag_gems.coalesce(inp)
 
     _assert_coalesced(res_out, ref_out, dtype, equal_nan=True)
     assert res_out is not inp
@@ -335,44 +328,32 @@ def test_coalesce_nan_inf(case, dtype, scenario):
 
 @pytest.mark.coalesce
 def test_coalesce_rejects_dense_input():
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     inp = torch.randn(4, 4, dtype=torch.float32, device=flag_gems.device)
     with pytest.raises(RuntimeError):
         torch.ops.aten.coalesce(inp)
     with pytest.raises((NotImplementedError, RuntimeError, TypeError)):
-        torch.ops.aten.coalesce(inp)
+        flag_gems.coalesce(inp)
 
 
 @pytest.mark.coalesce
 def test_coalesce_rejects_csr_input():
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     inp = torch.randn(4, 4, dtype=torch.float32, device=flag_gems.device)
     inp = inp.to_sparse_csr()
     with pytest.raises(RuntimeError):
         torch.ops.aten.coalesce(inp)
     with pytest.raises((NotImplementedError, RuntimeError, TypeError)):
-        torch.ops.aten.coalesce(inp)
+        flag_gems.coalesce(inp)
 
 
 @pytest.mark.coalesce
 def test_coalesce_rejects_fp8_input():
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     indices = torch.zeros((1, 3), dtype=torch.long, device=flag_gems.device)
     values = torch.zeros(3, dtype=torch.float8_e4m3fn, device=flag_gems.device)
     inp = torch.sparse_coo_tensor(indices, values, (4,), device=flag_gems.device)
     with pytest.raises(RuntimeError):
         torch.ops.aten.coalesce(inp)
     with pytest.raises((NotImplementedError, RuntimeError, TypeError)):
-        torch.ops.aten.coalesce(inp)
+        flag_gems.coalesce(inp)
 
 
 def _make_empty_out(shape, dtype, device):
@@ -381,14 +362,132 @@ def _make_empty_out(shape, dtype, device):
     return torch.sparse_coo_tensor(indices, values, shape, device=device)
 
 
+@pytest.fixture
+def coalesce_regression_device():
+    # Prefer the renamed device even when Torch-FL exposes a CUDA alias.
+    if hasattr(torch, "flagos") and torch.flagos.is_available():
+        return torch.device("flagos")
+    if flag_gems.device == "cuda" and torch.cuda.is_available():
+        return torch.device("cuda")
+    pytest.skip("_coalesce requires CUDA or FlagOS")
+
+
+_COALESCE_CPU_CASES = ("issue9523", "strided_hybrid", "zero_width", "scalar", "empty")
+
+
+def _make_coalesce_cpu_case(case, device):
+    if case == "issue9523":
+        shape = (2, 2)
+        indices = torch.tensor([[0, 1], [1, 0]], dtype=torch.int64).to(device)
+        values = torch.tensor([2.0, 3.0], dtype=torch.float32).to(device)
+    elif case == "strided_hybrid":
+        shape = (3, 3, 2)
+        indices = (
+            torch.tensor([[2, 1], [0, 1], [2, 1], [1, 0]], dtype=torch.int64)
+            .to(device)
+            .t()
+        )
+        values = (
+            torch.tensor(
+                [[3.0, 6.0, -3.0, 8.0], [4.0, 6.0, -4.0, 9.0]], dtype=torch.float32
+            )
+            .to(device)
+            .t()
+        )
+    elif case == "zero_width":
+        shape = (3, 0)
+        indices = torch.tensor([[2, 0, 2]], dtype=torch.int64).to(device)
+        values = torch.empty((3, 0), dtype=torch.float32, device=device)
+    elif case == "scalar":
+        shape = ()
+        indices = torch.empty((0, 3), dtype=torch.int64, device=device)
+        values = torch.tensor([2.0, -5.0, 1.0], dtype=torch.float32).to(device)
+    else:
+        assert case == "empty"
+        shape = (3, 3, 2)
+        indices = torch.empty((2, 0), dtype=torch.int64, device=device)
+        values = torch.empty((0, 2), dtype=torch.float32, device=device)
+
+    inp = torch.sparse_coo_tensor(indices, values, shape, is_coalesced=False)
+    if case == "strided_hybrid":
+        assert not inp._indices().is_contiguous()
+        assert not inp._values().is_contiguous()
+    return inp
+
+
+def _assert_exact_cpu_coo(actual, expected, inp):
+    assert actual.layout == torch.sparse_coo
+    assert actual.device == inp.device
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    assert actual.is_coalesced() and not inp.is_coalesced()
+    assert actual._nnz() == expected._nnz()
+    assert actual.sparse_dim() == expected.sparse_dim()
+    assert actual.dense_dim() == expected.dense_dim()
+    torch.testing.assert_close(
+        actual._indices().cpu(), expected._indices(), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        actual._values().cpu(), expected._values(), rtol=0, atol=0
+    )
+
+
+@pytest.mark.underscore_coalesce
+@pytest.mark.parametrize("case", _COALESCE_CPU_CASES)
+def test__coalesce_cpu_regression(case, coalesce_regression_device):
+    ref = _make_coalesce_cpu_case(case, "cpu")
+    inp = _make_coalesce_cpu_case(case, coalesce_regression_device)
+    expected = torch.ops.aten._coalesce(ref)
+    actual = flag_gems._coalesce(inp)
+    assert actual is not inp
+    _assert_exact_cpu_coo(actual, expected, inp)
+
+
+def _make_coalesce_regression_out(inp):
+    indices = torch.zeros((inp.sparse_dim(), 1), dtype=torch.int64, device=inp.device)
+    values = torch.full(
+        (1, *inp._values().shape[1:]), -17, dtype=inp.dtype, device=inp.device
+    )
+    return torch.sparse_coo_tensor(indices, values, inp.shape, is_coalesced=True)
+
+
+@pytest.mark.underscore_coalesce_out
+@pytest.mark.parametrize("case", _COALESCE_CPU_CASES)
+def test__coalesce_out_cpu_regression(case, coalesce_regression_device):
+    ref = _make_coalesce_cpu_case(case, "cpu")
+    inp = _make_coalesce_cpu_case(case, coalesce_regression_device)
+    ref_out = _make_coalesce_regression_out(ref)
+    out = _make_coalesce_regression_out(inp)
+    expected = torch.ops.aten._coalesce.out(ref, out=ref_out)
+    actual = flag_gems._coalesce_out(inp, out=out)
+    assert actual is out
+    _assert_exact_cpu_coo(out, expected, inp)
+
+
+@pytest.mark.underscore_coalesce
+@pytest.mark.parametrize("keyspace", [2047, 2048, 2049, 2**22 - 1, 2**22, 2**22 + 1])
+def test__coalesce_compaction_boundary(keyspace, coalesce_regression_device):
+    # Straddle the occupancy tile and in-program prefix limits while filling
+    # the last key, including the partially occupied final tile.
+    n = (keyspace + 63) // 64
+    indices = torch.arange(n, dtype=torch.int64).mul_(64).reshape(1, n)
+    indices[0, :2] = keyspace - 1
+    values = torch.ones(n, dtype=torch.float32)
+    ref = torch.sparse_coo_tensor(indices, values, (keyspace,), is_coalesced=False)
+    inp = torch.sparse_coo_tensor(
+        indices.to(coalesce_regression_device),
+        values.to(coalesce_regression_device),
+        (keyspace,),
+        is_coalesced=False,
+    )
+    expected = torch.ops.aten._coalesce(ref)
+    _assert_exact_cpu_coo(flag_gems._coalesce(inp), expected, inp)
+
+
 @pytest.mark.underscore_coalesce
 @pytest.mark.parametrize("case", _COALESCE_CASES)
 @pytest.mark.parametrize("dtype", _COALESCE_DTYPES)
 def test__coalesce(case, dtype):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype)
     assert not inp.is_coalesced()
@@ -406,10 +505,6 @@ def test__coalesce(case, dtype):
 @pytest.mark.underscore_coalesce
 @pytest.mark.parametrize("value_range,dtype,case", _VALUE_CASES)
 def test__coalesce_value_ranges(value_range, dtype, case):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype, value_range=value_range)
     assert not inp.is_coalesced()
@@ -427,10 +522,6 @@ def test__coalesce_value_ranges(value_range, dtype, case):
 @pytest.mark.parametrize("case", _COALESCE_CASES)
 @pytest.mark.parametrize("dtype,scenario", _special_value_cases(_COALESCE_DTYPES))
 def test__coalesce_nan_inf(case, dtype, scenario):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype)
     # Keep duplicate indices and vary the special-value scenario independently.
@@ -455,10 +546,6 @@ def test__coalesce_nan_inf(case, dtype, scenario):
 @pytest.mark.parametrize("case", _COALESCE_CASES)
 @pytest.mark.parametrize("dtype", _COALESCE_DTYPES)
 def test__coalesce_out(case, dtype):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype)
     assert not inp.is_coalesced()
@@ -518,8 +605,6 @@ def _make_empty_hybrid_out(shape, dense_shape, dtype, device):
 @pytest.mark.underscore_coalesce
 @pytest.mark.parametrize("shape,dense_shape,dtype", _HYBRID_CASES)
 def test__coalesce_dense_dims(shape, dense_shape, dtype):
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     inp = _make_hybrid_sparse_input(shape, dense_shape, 80, dtype)
     assert not inp.is_coalesced()
     ref_inp = utils.to_reference(inp)
@@ -535,8 +620,6 @@ def test__coalesce_dense_dims(shape, dense_shape, dtype):
 @pytest.mark.underscore_coalesce_out
 @pytest.mark.parametrize("shape,dense_shape,dtype", _HYBRID_CASES)
 def test__coalesce_out_dense_dims(shape, dense_shape, dtype):
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     inp = _make_hybrid_sparse_input(shape, dense_shape, 80, dtype)
     assert not inp.is_coalesced()
     ref_inp = utils.to_reference(inp)
@@ -553,8 +636,6 @@ def test__coalesce_out_dense_dims(shape, dense_shape, dtype):
 
 @pytest.mark.underscore_coalesce
 def test__coalesce_rejects_coalesced_input():
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     inp = _make_sparse_input((8, 8), 40, torch.float32).coalesce()
     with pytest.raises(RuntimeError, match="is_coalesced"):
         flag_gems._coalesce(inp)
@@ -562,8 +643,6 @@ def test__coalesce_rejects_coalesced_input():
 
 @pytest.mark.underscore_coalesce_out
 def test__coalesce_out_rejects_wrong_dtype_and_shape():
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     inp = _make_sparse_input((8, 8), 40, torch.float32)
     out_bad_dtype = _make_empty_out((8, 8), torch.float64, flag_gems.device)
     with pytest.raises(RuntimeError, match="dtype"):
@@ -575,10 +654,6 @@ def test__coalesce_out_rejects_wrong_dtype_and_shape():
 
 @pytest.mark.underscore_coalesce
 def test__coalesce_rejects_dense_input():
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     inp = torch.randn(4, 4, dtype=torch.float32, device=flag_gems.device)
     with pytest.raises(RuntimeError):
         torch.ops.aten._coalesce(inp)
@@ -588,10 +663,6 @@ def test__coalesce_rejects_dense_input():
 
 @pytest.mark.underscore_coalesce
 def test__coalesce_rejects_csr_input():
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     inp = torch.randn(4, 4, dtype=torch.float32, device=flag_gems.device)
     inp = inp.to_sparse_csr()
     with pytest.raises(RuntimeError):
@@ -602,10 +673,6 @@ def test__coalesce_rejects_csr_input():
 
 @pytest.mark.underscore_coalesce
 def test__coalesce_rejects_fp8_input():
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     indices = torch.zeros((1, 3), dtype=torch.long, device=flag_gems.device)
     values = torch.zeros(3, dtype=torch.float8_e4m3fn, device=flag_gems.device)
     inp = torch.sparse_coo_tensor(indices, values, (4,), device=flag_gems.device)

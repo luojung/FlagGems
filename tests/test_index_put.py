@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ast
 import random
 import time
 
@@ -20,6 +21,8 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.ops.index_put import generate_code
+from flag_gems.utils.code_utils import IndentedBuffer
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -31,9 +34,7 @@ else:
 
 INDEX_PUT_SHAPE_ACC_FALSE = (
     ((2**28,), ((2**16,),), (2**16,), False),
-    # grid.x = M / BLOCK_SIZE0 must stay within the launch limit, which is
-    # 65535 on some backends (e.g. enflame GCU300). M = 2**18 = 262144 exceeds
-    # it, so a kernel that chunks grid.x is required here.
+    # M = 2**18 requires more than 65535 programs with BLOCK_SIZE0 = 2.
     ((2**19,), ((2**18,),), (2**18,), False),
     ((32, 32), ((8,), (8,)), (8,), False),
     ((32, 32), ((8,), (2, 8)), (8,), False),
@@ -65,6 +66,67 @@ INDEX_PUT_SHAPE_ACC_TRUE = (
 
 # Make sure every thread has same seed.
 random.seed(time.time() // 100)
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_impl_
+@pytest.mark.parametrize("op", [flag_gems.index_put_, flag_gems._index_put_impl_])
+def test_index_put_large_grid_stride(op):
+    generator = torch.Generator().manual_seed(7205)
+    indices = torch.randperm(1 << 19, generator=generator)[:300_000]
+    values = torch.randn((300_000, 8), generator=generator)
+    inp = torch.zeros((1 << 19, 8), dtype=values.dtype)
+    expected = inp.clone().index_put_((indices,), values)
+    actual = inp.to(flag_gems.device)
+    op(actual, [indices.to(flag_gems.device)], values.to(flag_gems.device))
+    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_impl_
+@pytest.mark.parametrize("op", [flag_gems.index_put_, flag_gems._index_put_impl_])
+def test_index_put_empty_mask_and_negative_indices(op):
+    inp = torch.arange(32, dtype=torch.float32).reshape(4, 8).t()
+    actual = inp.to(flag_gems.device)
+    mask = torch.zeros(inp.shape, dtype=torch.bool, device=flag_gems.device)
+    scalar = torch.tensor(7.0, device=flag_gems.device)
+    op(actual, [mask], scalar)
+    torch.testing.assert_close(actual.cpu(), inp, atol=0, rtol=0)
+    indices = torch.tensor([-8, -1, 2])
+    values = torch.arange(12, dtype=inp.dtype).reshape(3, 4)
+    expected = inp.clone().index_put_((indices,), values)
+    op(actual, [indices.to(flag_gems.device)], values.to(flag_gems.device))
+    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_impl_
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon ordered scatter")
+@pytest.mark.parametrize("op", [flag_gems.index_put_, flag_gems._index_put_impl_])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_index_put_ordered_accumulation(op, dtype):
+    generator = torch.Generator().manual_seed(7205)
+    inp = torch.randn((32, 16), generator=generator).t().to(dtype)
+    indices = torch.randint(-16, 16, (389,), generator=generator)
+    values = torch.randn((32, 389), generator=generator).t().to(dtype)
+    expected = inp.double().index_add_(0, indices % 16, values.double())
+    device_indices = indices.to(flag_gems.device)
+    device_values = values.to(flag_gems.device)
+    previous = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(dtype == torch.float32)
+        results = []
+        for _ in range(4):
+            target = inp.to(flag_gems.device)
+            op(target, [device_indices], device_values, True)
+            results.append(target.cpu())
+    finally:
+        torch.use_deterministic_algorithms(previous, warn_only=warn_only)
+    for result in results[1:]:
+        torch.testing.assert_close(result, results[0], atol=0, rtol=0)
+    relative_error = (results[0].double() - expected).abs().max() / expected.abs().max()
+    assert relative_error <= max(1e-6, torch.finfo(dtype).eps)
 
 
 def gen_indices_for_index_put(input_shape, indices_shape, accumulate, is_bool):
@@ -365,6 +427,57 @@ def test_index_put_mixed_none_and_tensor(input_shape, indices_config, dtype):
 # observable instead of corrupting unrelated memory. See Issue #6411.
 
 _INDEX_PUT_ENTRIES = ["index_put_", "_index_put_impl_"]
+
+
+@pytest.mark.index_put_
+@pytest.mark.parametrize("op_name", _INDEX_PUT_ENTRIES)
+@pytest.mark.parametrize("accumulate", [False, True])
+def test_index_put__large_n_grid(op_name, accumulate):
+    """Trailing tiles beyond grid.y=65535 must all receive their writes."""
+    if flag_gems.device != "cuda":
+        pytest.skip("requires CUDA-compatible memory accounting")
+    # BLOCK_SIZE1 = 2048; this extent needs 65536 trailing tiles.
+    width = 2048 * 65535 + 1
+    if torch.cuda.mem_get_info()[0] < width * 4 + 2**30:
+        pytest.skip("requires ~1.5 GiB of free memory")
+    inp = torch.empty((1, width), device=flag_gems.device, dtype=torch.float32)
+    inp.fill_(1)
+    index = torch.tensor([0], dtype=torch.int64, device=inp.device)
+    values = torch.tensor([[3.0]], dtype=inp.dtype, device=inp.device)
+    values = values.expand(1, width)
+    getattr(flag_gems, op_name)(inp, [index], values, accumulate)
+    expected = 4.0 if accumulate else 3.0
+    assert torch.all(inp == expected).item()
+
+
+def test_index_put__generated_grid_is_capped_and_stride_covers_all_tiles():
+    """Generated launches cap grid.x and walk all tiles."""
+    inp = torch.empty((1,), device=flag_gems.device)
+    index = torch.empty((1,), dtype=torch.int64, device=flag_gems.device)
+    code = generate_code(
+        (inp, [index], inp), "_index_put_wrapper", "_index_put_jit", IndentedBuffer()
+    ).getvalue()
+    module = ast.parse(code)
+    kernel = next(
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_index_put_jit"
+    )
+    loop = next(node for node in ast.walk(kernel) if isinstance(node, ast.For))
+    assert isinstance(loop.iter, ast.Call)
+    assert ast.unparse(loop.iter).endswith("ext.num_programs(axis=0))")
+    wrapper = next(
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_index_put_wrapper"
+    )
+    assert ".to(tl.int64)" in ast.unparse(kernel)
+    launch_grid = next(
+        node
+        for node in wrapper.body
+        if isinstance(node, ast.FunctionDef) and node.name == "grid"
+    )
+    assert "65535" in ast.unparse(launch_grid)
 
 
 @pytest.mark.index_put_

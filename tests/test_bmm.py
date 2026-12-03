@@ -87,7 +87,17 @@ FP8_W8A8_BLOCK_SCALE_BMM_SHAPES = [
 
 
 def _is_fp8e4nv_supported():
-    if flag_gems.device != "cuda" or FP8_DTYPE is None:
+    if FP8_DTYPE is None:
+        return False
+    if flag_gems.vendor_name == "enflame":
+        # GCU has no CUDA capability query; probe whether the backend can
+        # allocate an fp8e4nv tensor instead.
+        try:
+            torch.zeros(1, dtype=FP8_DTYPE, device=flag_gems.device)
+        except Exception:
+            return False
+        return True
+    if flag_gems.device != "cuda":
         return False
     major, minor = torch.cuda.get_device_capability()
     return major + minor / 10 >= 8.9
@@ -286,3 +296,16 @@ def test_bmm_empty_dimensions_reject_mismatch(a_shape, b_shape, message, use_out
             flag_gems.bmm_out(mat1, mat2, out=out)
         else:
             flag_gems.bmm(mat1, mat2)
+
+
+@pytest.mark.bmm
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP64 lowering")
+@pytest.mark.parametrize("k", [128, 9841])
+def test_bmm_fp64_broadcast_scalar(k):
+    dev = flag_gems.device
+    a = torch.ones((2, k, 3), device=dev, dtype=torch.float64).transpose(1, 2)
+    b = torch.tensor(1.25, device=dev, dtype=torch.float64).expand(2, k, 3)
+    assert b.stride() == (0, 0, 0)
+    actual = flag_gems.bmm(a, b).cpu()
+    expected = torch.full((2, 3, 3), 1.25 * k, dtype=torch.float64)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

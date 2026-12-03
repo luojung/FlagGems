@@ -309,6 +309,14 @@ def _bmm_regular_kernel(
 
 
 def _launch_generic(A, B, out, batch, M, N, K):
+    if A.dtype == torch.float64 and K >= 8192 and B.stride() == (0, 0, 0):
+        # The DTK 26.04 gfx938 optimizer can crash on the long FP64 loop
+        # with a constant B address (FlagTree #1760). Materialize only the
+        # reduction axis, not batch * K * N: the loop sees a nonzero K stride
+        # and B is still broadcast across the other dimensions.
+        from flag_gems.ops.contiguous import contiguous
+
+        B = contiguous(B[:1, :, :1]).expand(batch, K, N)
     tile_m = 16 if M <= 16 else 32 if M <= 32 else 64
     tile_n = 16 if N <= 16 else 32 if N <= 32 else 64
     tile_k = 32
@@ -777,7 +785,7 @@ def _validate_inputs(A, B):
 
 
 def bmm(A, B):
-    logger.debug("GEMS BMM")
+    logger.debug("GEMS_HYGON BMM")
     _validate_inputs(A, B)
     batch, M, K = A.shape
     N = B.shape[2]
@@ -846,7 +854,7 @@ def check_out_autograd(op, *tensors):
 
 
 def bmm_out(A, B, out):
-    logger.debug("GEMS BMM_OUT")
+    logger.debug("GEMS_HYGON BMM_OUT")
     check_out_autograd("bmm", A, B, out)
     _validate_inputs(A, B)
     if out.dtype != A.dtype or out.device != A.device:
