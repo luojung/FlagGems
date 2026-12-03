@@ -461,3 +461,75 @@ def test_hygon_ragged_nondefault_scalars_keep_precision(alpha, beta):
     a = torch.empty((303, 320), device=flag_gems.device)
     b = torch.empty((320, 320), device=flag_gems.device).t()
     assert addmm_kernel90._eligible(a, b, alpha, beta)
+
+
+@pytest.mark.addmm
+@pytest.mark.parametrize(
+    "backend,arch,dtype,m,n,k,transposed,beta,expected",
+    [
+        ("hip", "gfx938", torch.bfloat16, 2048, 2048, 2048, False, 1, True),
+        ("hip", "gfx938", torch.bfloat16, 1024, 2048, 2048, True, 1, True),
+        ("hip", "gfx938", torch.bfloat16, 1023, 2048, 2048, False, 1, False),
+        ("hip", "gfx938", torch.bfloat16, 2048, 2047, 2048, False, 1, False),
+        ("hip", "gfx938", torch.bfloat16, 2048, 2048, 2047, False, 1, False),
+        ("hip", "gfx938", torch.bfloat16, 2048, 2048, 2048, False, 0, False),
+        ("hip", "gfx938", torch.float16, 2048, 2048, 2048, False, 1, False),
+        ("hip", "gfx936", torch.bfloat16, 2048, 2048, 2048, False, 1, False),
+        ("hcu", "gfx938", torch.bfloat16, 2048, 2048, 2048, False, 1, False),
+    ],
+)
+def test_hygon_gfx938_bf16_generic_target(
+    monkeypatch, backend, arch, dtype, m, n, k, transposed, beta, expected
+):
+    from types import SimpleNamespace
+
+    import triton
+
+    from flag_gems.runtime.backend._hygon.ops import addmm_kernel90
+
+    monkeypatch.setattr(
+        triton.runtime.driver.active,
+        "get_current_target",
+        lambda: SimpleNamespace(backend=backend, arch=arch),
+    )
+    a = torch.empty((m, k), dtype=dtype)
+    b = (
+        torch.empty((n, k), dtype=dtype).t()
+        if transposed
+        else torch.empty((k, n), dtype=dtype)
+    )
+    bias = torch.empty(n, dtype=dtype)
+    assert addmm_kernel90._use_gfx938_generic_bf16(bias, a, b, 1, beta) is expected
+
+
+@pytest.mark.addmm
+@pytest.mark.parametrize("transposed", [False, True])
+def test_hygon_gfx938_bf16_uses_generic(monkeypatch, transposed):
+    import triton
+
+    from flag_gems.runtime.backend._hygon.ops import addmm_kernel90
+
+    target = triton.runtime.driver.active.get_current_target()
+    if (target.backend, str(target.arch)) != ("hip", "gfx938"):
+        pytest.skip("specific to HIP/gfx938")
+
+    def forbidden_specialization(*args, **kwargs):
+        pytest.fail("HIP/gfx938 projection should use the generic implementation")
+
+    monkeypatch.setattr(addmm_kernel90, "_eligible", forbidden_specialization)
+    m, k, n = 1024, 2048, 2048
+    generator = torch.Generator().manual_seed(20261109)
+
+    def rand(shape):
+        return (torch.randn(shape, generator=generator) * 0.25).to(torch.bfloat16)
+
+    bias, a = rand((n,)), rand((m, k))
+    b_storage = rand((n, k) if transposed else (k, n))
+    b = b_storage.t() if transposed else b_storage
+    bd = b_storage.to(flag_gems.device)
+    if transposed:
+        bd = bd.t()
+    result = flag_gems.addmm(bias.to(flag_gems.device), a.to(flag_gems.device), bd)
+    assert result.device == bd.device and result.dtype == a.dtype
+    expected = torch.addmm(bias.float(), a.float(), b.float()).to(torch.bfloat16)
+    torch.testing.assert_close(result.cpu(), expected)

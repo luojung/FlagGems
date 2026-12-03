@@ -2,13 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Grouped GEMM and small-output reductions for Hygon addmm."""
 
+from functools import lru_cache
+
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.addmm import _addmm_impl, _make_addmm_kernel
 from flag_gems.ops.addmm import addmm as _generic_addmm
 from flag_gems.ops.addmm import addmm_out as _generic_addmm_out
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import get_tuned_config, torch_device_fn
 
 from .addmm import addmm as _upstream_addmm
 from .addmm import addmm_out as _upstream_addmm_out
@@ -707,7 +710,42 @@ def _launch(bias, a, b, out, alpha, beta):
     return out
 
 
+def _use_gfx938_generic_bf16(bias, a, b, alpha, beta):
+    # On HIP/gfx938, the grouped/single-tile path regresses for the
+    # N=K=2048 BF16 projection with vector bias and either dense B layout.
+    # The existing Hygon fallback uses a different kernel, also slower here
+    # than the common implementation used by R7. Leave other cases unchanged.
+    if (
+        a.dtype != torch.bfloat16
+        or b.dtype != a.dtype
+        or bias.dtype != a.dtype
+        or a.ndim != 2
+        or a.shape[0] < 1024
+        or a.shape[1] != 2048
+        or b.shape != (2048, 2048)
+        or bias.shape != (2048,)
+        or not a.is_contiguous()
+        or not bias.is_contiguous()
+        or b.stride() not in ((2048, 1), (1, 2048))
+        or alpha != 1
+        or beta != 1
+    ):
+        return False
+    target = triton.runtime.driver.active.get_current_target()
+    return target.backend == "hip" and str(target.arch) == "gfx938"
+
+
+@lru_cache(maxsize=1)
+def _gfx938_projection_kernel():
+    # R8 no longer provides the R7 Hygon candidates under the common addmm key.
+    return _make_addmm_kernel(get_tuned_config("addmm_gfx938_projection"))
+
+
 def addmm(bias, a, b, *, beta=1, alpha=1):
+    if _use_gfx938_generic_bf16(bias, a, b, alpha, beta):
+        return _addmm_impl(
+            bias, a, b, None, beta, alpha, kernel=_gfx938_projection_kernel()
+        )
     if not _eligible(a, b, alpha, beta):
         fallback = (
             _generic_addmm
