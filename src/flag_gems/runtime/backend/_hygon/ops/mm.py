@@ -255,14 +255,14 @@ def _mm_default(a, b):
         return zero_(c)
 
     # handle non-contiguous inputs if necessary
-    if a.stride(0) > 1 and a.stride(1) > 1:
+    s_a0, s_a1 = a.stride(0), a.stride(1)
+    if s_a0 > 1 and s_a1 > 1:
         a = a.contiguous()
-    if b.stride(0) > 1 and b.stride(1) > 1:
+        s_a0, s_a1 = a.stride(0), a.stride(1)
+    s_b0, s_b1 = b.stride(0), b.stride(1)
+    if s_b0 > 1 and s_b1 > 1:
         b = b.contiguous()
-    # launch kernel
-    grid = lambda META: (
-        triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
-    )
+        s_b0, s_b1 = b.stride(0), b.stride(1)
     is_lowp = a.dtype in (torch.float16, torch.bfloat16) and b.dtype in (
         torch.float16,
         torch.bfloat16,
@@ -271,7 +271,8 @@ def _mm_default(a, b):
         block_m, block_n, block_k, num_stages = 128, 128, 64, 2
     else:
         block_m, block_n, block_k, num_stages = 64, 64, 32, 1
-    a_col_major = a.stride(0) == 1 and a.stride(1) > 1
+    a_col_major = s_a0 == 1 and s_a1 > 1
+    grid = (((M + block_m - 1) // block_m) * ((N + block_n - 1) // block_n),)
     with torch_device_fn.device(a.device):
         mm_kernel[grid](
             a,
@@ -280,12 +281,12 @@ def _mm_default(a, b):
             M,
             N,
             K,
-            a.stride(0),
-            a.stride(1),
-            b.stride(0),
-            b.stride(1),
-            c.stride(0),
-            c.stride(1),
+            s_a0,
+            s_a1,
+            s_b0,
+            s_b1,
+            N,
+            1,
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             BLOCK_K=block_k,
@@ -299,46 +300,29 @@ def _mm_default(a, b):
     return c
 
 
-def mm(a, b):
-    """Hygon GEMM with native-stride kernels and selected BF16 launches."""
-    assert a.ndim == 2 and b.ndim == 2, "mm expects matrices"
-    assert a.shape[1] == b.shape[0], "incompatible dimensions"
-    if a.dtype != b.dtype or a.dtype not in (
-        torch.float32,
-        torch.float64,
-        torch.bfloat16,
-    ):
-        return _mm_default(a, b)
-    m, k = a.shape
-    n = b.shape[1]
-    if m == 0 or n == 0 or k == 0:
-        return _mm_default(a, b)
-    _INT32_MAX = (1 << 31) - 1
-    max_a_off = (m - 1) * a.stride(0) + (k - 1) * a.stride(1)
-    max_b_off = (k - 1) * b.stride(0) + (n - 1) * b.stride(1)
-    if m * n > _INT32_MAX or max_a_off > _INT32_MAX or max_b_off > _INT32_MAX:
-        return _mm_default(a, b)
-    if a.dtype == b.dtype == torch.float32 and a.device == b.device:
-        from .mm_specialized.fp32_workloads import FP32_WORKLOADS
+_MM_DISPATCH_LOADED = False
+_MM_ARCH = None
+_FP32_WORKLOADS = None
+_TRY_MM = None
+_SELECT_CONFIG = None
+_MM_KERNELS = None
 
-        key = (
-            m,
-            k,
-            n,
-            *a.stride(),
-            *b.stride(),
-            a.storage_offset(),
-            b.storage_offset(),
-        )
-        if key in FP32_WORKLOADS:
-            from .mm_specialized import try_mm
 
-            with torch_device_fn.device(a.device):
-                if triton.runtime.driver.active.get_current_target().arch == "gfx936":
-                    selected = try_mm(a, b)
-                    return selected if selected is not None else _mm_default(a, b)
+def _ensure_mm_dispatch():
+    global _MM_DISPATCH_LOADED, _MM_ARCH, _FP32_WORKLOADS, _TRY_MM, _SELECT_CONFIG, _MM_KERNELS
+    if _MM_DISPATCH_LOADED:
+        return
+    try:
+        _MM_ARCH = triton.runtime.driver.active.get_current_target().arch
+    except Exception:
+        _MM_ARCH = ""
+    if _MM_ARCH == "gfx936":
+        from .mm_specialized import try_mm as _try_mm
+        from .mm_specialized.fp32_workloads import FP32_WORKLOADS as _fp32_wl
 
-    from .mm_config import select_config
+        _FP32_WORKLOADS = _fp32_wl
+        _TRY_MM = _try_mm
+    from .mm_config import select_config as _sel_cfg
     from .mm_kernels import (
         reduction,
         simt,
@@ -350,9 +334,66 @@ def mm(a, b):
         transpose,
     )
 
-    cfg = select_config(a, b)
+    _SELECT_CONFIG = _sel_cfg
+    _MM_KERNELS = (
+        reduction,
+        simt,
+        small_k,
+        split_reduce,
+        tiled,
+        tiled_fast,
+        tiled_unrolled,
+        transpose,
+    )
+    _MM_DISPATCH_LOADED = True
+
+
+def mm(a, b):
+    """Hygon GEMM with native-stride kernels and selected BF16 launches."""
+    assert a.ndim == 2 and b.ndim == 2, "mm expects matrices"
+    assert a.shape[1] == b.shape[0], "incompatible dimensions"
+    a_dtype = a.dtype
+    if a_dtype != b.dtype or a_dtype not in (
+        torch.float32,
+        torch.float64,
+        torch.bfloat16,
+    ):
+        return _mm_default(a, b)
+    m, k = a.shape
+    n = b.shape[1]
+    if m == 0 or n == 0 or k == 0:
+        return _mm_default(a, b)
+    _INT32_MAX = 2147483647
+    s_a0, s_a1 = a.stride(0), a.stride(1)
+    s_b0, s_b1 = b.stride(0), b.stride(1)
+    if (
+        m * n > _INT32_MAX
+        or (m - 1) * s_a0 + (k - 1) * s_a1 > _INT32_MAX
+        or (k - 1) * s_b0 + (n - 1) * s_b1 > _INT32_MAX
+    ):
+        return _mm_default(a, b)
+    if not _MM_DISPATCH_LOADED:
+        _ensure_mm_dispatch()
+    if _FP32_WORKLOADS is not None and a_dtype == torch.float32 and a.device == b.device:
+        key = (m, k, n, s_a0, s_a1, s_b0, s_b1, a.storage_offset(), b.storage_offset())
+        if key in _FP32_WORKLOADS:
+            with torch_device_fn.device(a.device):
+                selected = _TRY_MM(a, b)
+                return selected if selected is not None else _mm_default(a, b)
+
+    cfg = _SELECT_CONFIG(a, b)
     if cfg is None:
         return _mm_default(a, b)
+    (
+        reduction,
+        simt,
+        small_k,
+        split_reduce,
+        tiled,
+        tiled_fast,
+        tiled_unrolled,
+        transpose,
+    ) = _MM_KERNELS
     c = torch.empty((m, n), device=a.device, dtype=a.dtype)
     kind = cfg["kind"]
     with torch_device_fn.device(a.device):

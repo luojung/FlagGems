@@ -21,6 +21,11 @@ import triton.language as tl
 from triton.runtime import driver
 
 from flag_gems import runtime
+from flag_gems.ops.layernorm import layer_norm_loop_kernel as _precise_loop
+from flag_gems.ops.layernorm import layer_norm_persistent_kernel as _precise_persistent
+from flag_gems.ops.layernorm import (
+    layer_norm_persistent_kernel_multiline as _precise_multiline,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -495,12 +500,30 @@ def _layer_norm_forward(input, normalized_shape, weight=None, bias=None, eps=1e-
     mean = torch.empty(M, dtype=torch.float32, device=input.device)
     rstd = torch.empty_like(mean)
 
+    multiline = layer_norm_persistent_kernel_multiline
+    persistent = layer_norm_persistent_kernel
+    loop = layer_norm_loop_kernel
+    moments = {}
+    if input.dtype == torch.float32:
+        multiline, persistent, loop = (
+            _precise_multiline,
+            _precise_persistent,
+            _precise_loop,
+        )
+        depth = max(1, (triton.cdiv(N // 8, 16) - 1).bit_length())
+        moments = dict(
+            USE_CASCADE=True,
+            MOMENTS_N=N,
+            MOMENTS_DEPTH=depth,
+            MOMENTS_STACK=triton.next_power_of_2(depth),
+            enable_fp_fusion=False,
+        )
     with torch_device_fn.device(input.device):
         if N <= 128:
             TILE_N = triton.next_power_of_2(N)
             TILE_M = triton.cdiv(1024, TILE_N)
             grid = (triton.cdiv(M, TILE_M), 1, 1)
-            layer_norm_persistent_kernel_multiline[grid](
+            multiline[grid](
                 input,
                 y,
                 weight,
@@ -512,11 +535,12 @@ def _layer_norm_forward(input, normalized_shape, weight=None, bias=None, eps=1e-
                 eps,
                 TILE_M,
                 TILE_N,
+                **moments,
             )
         elif N <= 4096:
             TILE_N = triton.next_power_of_2(N)
             grid = (M, 1, 1)
-            layer_norm_persistent_kernel[grid](
+            persistent[grid](
                 input,
                 y,
                 weight,
@@ -527,10 +551,11 @@ def _layer_norm_forward(input, normalized_shape, weight=None, bias=None, eps=1e-
                 N,
                 eps,
                 TILE_N,
+                **moments,
             )
         else:
             grid = (M, 1, 1)
-            layer_norm_loop_kernel[grid](
+            loop[grid](
                 input,
                 y,
                 weight,
@@ -540,6 +565,7 @@ def _layer_norm_forward(input, normalized_shape, weight=None, bias=None, eps=1e-
                 M,
                 N,
                 eps,
+                **moments,
             )
     return y, mean, rstd
 
@@ -750,6 +776,7 @@ def native_layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5)
     # prepared eager launch assumes concrete metadata and ordinary Tensors.
     if (
         type(input) is not torch.Tensor
+        or input.dtype == torch.float32
         or torch.compiler.is_compiling()
         or (weight is not None and type(weight) is not torch.Tensor)
         or (bias is not None and type(bias) is not torch.Tensor)

@@ -349,16 +349,14 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
 
     if len(dim) == 1:
         dim = dim[0]
-        N = inp.shape[dim]
-        M = reduce(lambda x, y: x * y, shape[:dim], 1)
-        inp = inp.contiguous()
-        K = inp.numel() // M // N
+        N = shape[dim]
+        M = math.prod(shape[:dim]) if dim > 0 else 1
+        if not inp.is_contiguous():
+            inp = inp.contiguous()
+        K = inp.numel() // (M * N)
         shape[dim] = 1
         _out_provided = out is not None
         if _out_provided:
-            # Resize out to the expected output shape, matching native PyTorch
-            # sum.out behavior. The caller (e.g. logsumexp) may pass a
-            # zero-size placeholder that needs to be resized before use.
             if keepdim:
                 out.resize_(shape)
             else:
@@ -368,29 +366,27 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
 
         with torch_device_fn.device(inp.device):
             if K > 1:
-                # HIP limits gridDim * blockDim to less than 2**32 per axis.
-                # Split large row counts over X/Y (K tiles move to Z) rather
-                # than overflowing X — same treatment as sum_dim_kernel_inner.
-                grid_x = min(M, 65535)
-                grid = lambda meta: (
-                    grid_x,
-                    triton.cdiv(M, grid_x),
-                    triton.cdiv(K, meta["TILE_K"]),
-                )
+                grid_x = M if M < 65535 else 65535
+                grid_y = (M + grid_x - 1) // grid_x
+                if K <= 16:
+                    grid = (grid_x, grid_y, 1)
+                else:
+                    grid = lambda meta: (
+                        grid_x,
+                        grid_y,
+                        (K + meta["TILE_K"] - 1) // meta["TILE_K"],
+                    )
                 sum_dim_kernel_non_inner[grid](
                     out,
                     inp,
                     M,
                     N,
                     K,
-                    USE_INT64_INDEX=N * K > 2**31,
+                    USE_INT64_INDEX=N * K > 2147483647,
                 )
             else:
-                # HIP limits gridDim * blockDim to less than 2**32 per axis.
-                # Split large row counts over X/Y rather than overflowing X.
-                grid_x = min(M, 65535)
-                grid = (grid_x, triton.cdiv(M, grid_x), 1)
-                sum_dim_kernel_inner[grid](
+                grid_x = M if M < 65535 else 65535
+                sum_dim_kernel_inner[(grid_x, (M + grid_x - 1) // grid_x, 1)](
                     out,
                     inp,
                     M,
