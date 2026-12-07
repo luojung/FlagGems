@@ -836,9 +836,10 @@ def _launch(bias, a, b, out, alpha, beta):
             )
         elif (
             a.dtype == b.dtype == out.dtype == torch.float32
-            and m >= 256
-            and n >= 512
-            and 1024 <= k <= 2048
+            and (
+                (m >= 256 and n >= 512 and 1024 <= k <= 2048)
+                or (m >= 4096 and n >= 256 and 256 <= k <= 2048)
+            )
             and alpha == 1
             and beta == 1
             and is_hygon_mmac_arch()
