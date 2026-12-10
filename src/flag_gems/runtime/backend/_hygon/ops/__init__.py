@@ -225,6 +225,7 @@ from .conv_depthwise2d import conv_depthwise2d
 from .conv_tbc_backward import conv_tbc_backward
 from .convolution_overrideable import convolution_overrideable
 from .convolution_overrideable_out import convolution_overrideable_out
+from .copy import copy, copy_
 from .cudnn_convolution import cudnn_convolution
 from .dequantize import dequantize
 from .diagonal_scatter import diagonal_scatter
@@ -623,6 +624,8 @@ __all__ = [
     "conv2d",
     "conv_depthwise2d",
     "conv_tbc_backward",
+    "copy",
+    "copy_",
     "convolution_overrideable",
     "convolution_overrideable_out",
     "cudnn_convolution",
