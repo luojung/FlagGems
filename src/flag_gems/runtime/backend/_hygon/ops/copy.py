@@ -72,6 +72,50 @@ def _flat_cast_peeled_kernel(
 
 @libentry()
 @triton.jit
+def _fp32_to_bf16_vec_kernel(
+    src_u32_ptr,
+    dst_u32_ptr,
+    n_pairs,
+    n_full_blocks,
+    BLOCK_PAIRS: tl.constexpr,
+):
+    """Vectorized paired FP32 -> BF16 cast with IEEE RNE rounding.
+
+    Loads contiguous 2*BLOCK_PAIRS uint32 words, splits even/odd lanes,
+    applies integer RNE rounding (preserving quiet NaNs), and writes packed
+    32-bit pairs to eliminate 16-bit store pressure on mid-sized tensors.
+    """
+    pid = tl.program_id(0)
+    base = pid * BLOCK_PAIRS
+    if pid < n_full_blocks:
+        offs2 = base * 2 + tl.arange(0, BLOCK_PAIRS * 2)
+        tl.multiple_of(offs2, 8)
+        raw = tl.load(src_u32_ptr + offs2)
+        b0, b1 = tl.split(tl.reshape(raw, (BLOCK_PAIRS, 2)))
+        r0 = 0x7FFF + ((b0 >> 16) & 1)
+        r1 = 0x7FFF + ((b1 >> 16) & 1)
+        q0 = tl.where((b0 & 0x7FFFFFFF) > 0x7F800000, (b0 >> 16) | 0x0040, (b0 + r0) >> 16)
+        q1 = tl.where((b1 & 0x7FFFFFFF) > 0x7F800000, (b1 >> 16) | 0x0040, (b1 + r1) >> 16)
+        packed = (q0 & 0xFFFF) | ((q1 & 0xFFFF) << 16)
+        p = base + tl.arange(0, BLOCK_PAIRS)
+        tl.multiple_of(p, 4)
+        tl.store(dst_u32_ptr + p, packed)
+    else:
+        offs2 = base * 2 + tl.arange(0, BLOCK_PAIRS * 2)
+        mask2 = offs2 < (n_pairs * 2)
+        raw = tl.load(src_u32_ptr + offs2, mask=mask2, other=0)
+        b0, b1 = tl.split(tl.reshape(raw, (BLOCK_PAIRS, 2)))
+        r0 = 0x7FFF + ((b0 >> 16) & 1)
+        r1 = 0x7FFF + ((b1 >> 16) & 1)
+        q0 = tl.where((b0 & 0x7FFFFFFF) > 0x7F800000, (b0 >> 16) | 0x0040, (b0 + r0) >> 16)
+        q1 = tl.where((b1 & 0x7FFFFFFF) > 0x7F800000, (b1 >> 16) | 0x0040, (b1 + r1) >> 16)
+        packed = (q0 & 0xFFFF) | ((q1 & 0xFFFF) << 16)
+        p = base + tl.arange(0, BLOCK_PAIRS)
+        tl.store(dst_u32_ptr + p, packed, mask=(p < n_pairs))
+
+
+@libentry()
+@triton.jit
 def _row_copy_1d_kernel(
     src_ptr,
     dst_ptr,
@@ -291,9 +335,49 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
 
     # 1. Contiguous fast path (also handles leading/trailing size-1 dims)
     if src.is_contiguous() or (not outer_s and S == 1):
-        block, warps = _pick_tier_block_warps(n, elem_bytes)
         flat_src = src.reshape(-1)
         flat_dst = dst.reshape(-1)
+        # Paired vectorized FP32 -> BF16 cast for mid-sized even tensors
+        if (
+            src.dtype == torch.float32
+            and dst.dtype == torch.bfloat16
+            and 200_000 <= n <= 4_000_000
+            and n % 2 == 0
+            and flat_src.data_ptr() % 4 == 0
+            and flat_dst.data_ptr() % 4 == 0
+        ):
+            n_pairs = n // 2
+            bp, pw = (512, 2) if n <= 512_000 else (1024, 4)
+            n_full_blocks = n_pairs // bp
+            grid = (triton.cdiv(n_pairs, bp),)
+            _launch_on_device(
+                device_index,
+                lambda: _fp32_to_bf16_vec_kernel[grid](
+                    flat_src.view(torch.uint32),
+                    flat_dst.view(torch.uint32),
+                    n_pairs,
+                    n_full_blocks,
+                    BLOCK_PAIRS=bp,
+                    num_warps=pw,
+                    num_stages=1,
+                ),
+            )
+            return dst
+
+        block, warps = _pick_tier_block_warps(n, elem_bytes)
+        extra_kwargs = {}
+        # Tail-straggler reduction for mid-sized INT64->FP32 and ~1MB FP32->BF16
+        if (
+            src.dtype == torch.int64
+            and dst.dtype == torch.float32
+            and 4_096 <= n <= 4_000_000
+        ) or (
+            src.dtype == torch.float32
+            and dst.dtype == torch.bfloat16
+            and 65_536 <= n < 200_000
+        ):
+            block, warps = 1024, 4
+            extra_kwargs = {"num_stages": 1, "allow_flush_denorm": False}
         # Reinterpret same-dtype 4-byte-aligned tensors as int32 for wider traffic
         if (
             src.dtype == dst.dtype
@@ -324,6 +408,7 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
                 BLOCK_SIZE=block,
                 TO_BOOL=to_bool,
                 num_warps=warps,
+                **extra_kwargs,
             ),
         )
         return dst
