@@ -348,6 +348,7 @@ from .norm_scalaropt_dim import norm_scalaropt_dim
 from .nuclear_norm import nuclear_norm
 from .or_tensor import or_tensor
 from .ormqr import ormqr
+from .pad import constant_pad_nd
 from .pad_sequence import pad_sequence
 from .per_token_group_quant_fp8 import SUPPORTED_FP8_DTYPE, per_token_group_quant_fp8
 from .pow import (
@@ -450,6 +451,7 @@ from .weight_norm import (
     weight_norm_interface,
     weight_norm_interface_backward,
 )
+from .zeros import zero_
 
 __all__ = [
     "_adaptive_avg_pool2d_backward",
@@ -627,6 +629,7 @@ __all__ = [
     "clamp_tensor_",
     "clone",
     "conj_physical",
+    "constant_pad_nd",
     "contiguous",
     "conv1d",
     "conv2d",
@@ -857,4 +860,5 @@ __all__ = [
     "weight_norm_except_dim_backward",
     "weight_norm_interface",
     "weight_norm_interface_backward",
+    "zero_",
 ]
