@@ -138,6 +138,7 @@ def layer_norm_persistent_kernel(
     MOMENTS_N: tl.constexpr = 0,
     MOMENTS_DEPTH: tl.constexpr = 1,
     MOMENTS_STACK: tl.constexpr = 1,
+    MOMENTS_VAR_SCALE: tl.constexpr = 1.1920928955078125e-7,
 ):
     # using 1d tile makes code clean
     # Map the program id to the row of X and Y it should compute.
@@ -154,7 +155,7 @@ def layer_norm_persistent_kernel(
     var = sum_square / N
     if USE_CASCADE:
         accurate = (
-            ((var < m * m * 1.1920928955078125e-7) & (N > 1))
+            ((var < m * m * MOMENTS_VAR_SCALE) & (N > 1))
             | (var != var)
             | (tl.abs(m) == float("inf"))
         )
@@ -209,6 +210,7 @@ def layer_norm_persistent_kernel_multiline(
     MOMENTS_N: tl.constexpr = 0,
     MOMENTS_DEPTH: tl.constexpr = 1,
     MOMENTS_STACK: tl.constexpr = 1,
+    MOMENTS_VAR_SCALE: tl.constexpr = 1.1920928955078125e-7,
 ):
     # Map the program id to the row of X and Y it should compute.
     pid = ext.program_id(0)
@@ -229,7 +231,7 @@ def layer_norm_persistent_kernel_multiline(
     var = sum_square / N
     if USE_CASCADE:
         accurate = (
-            ((var < m * m * 1.1920928955078125e-7) & (N > 1))
+            ((var < m * m * MOMENTS_VAR_SCALE) & (N > 1))
             | (var != var)
             | (tl.abs(m) == float("inf"))
         )
@@ -278,6 +280,7 @@ def layer_norm_loop_kernel(
     MOMENTS_N: tl.constexpr = 0,
     MOMENTS_DEPTH: tl.constexpr = 1,
     MOMENTS_STACK: tl.constexpr = 1,
+    MOMENTS_VAR_SCALE: tl.constexpr = 1.1920928955078125e-7,
 ):
     # Map the program id to the row of X and Y it should compute.
     pid = ext.program_id(0)
@@ -314,7 +317,7 @@ def layer_norm_loop_kernel(
     m = final_m
     if USE_CASCADE:
         accurate = (
-            ((var < m * m * 1.1920928955078125e-7) & (N > 1))
+            ((var < m * m * MOMENTS_VAR_SCALE) & (N > 1))
             | (var != var)
             | (tl.abs(m) == float("inf"))
         )
@@ -701,10 +704,13 @@ def _layer_norm_generic(input, normalized_shape, weight=None, bias=None, eps=1e-
     bias = None if bias is None else bias.contiguous()
     y = torch.empty_like(input)
 
-    # NOTE: when the input is half-precision(either float16 or bfloat16)
-    # these statistical data saved for backward is in single precision
-    mean = torch.empty(M, dtype=input.dtype, device=input.device)
-    rstd = torch.empty(M, dtype=input.dtype, device=input.device)
+    # NOTE: ATen keeps these statistics in the accumulation dtype, which is
+    # float32 for fp16/bfloat16 input. Allocating them in the input dtype
+    # rounds mean/rstd before the backward pass and loses precision in the
+    # affine weight gradient.
+    stats_dtype = torch.promote_types(input.dtype, torch.float32)
+    mean = torch.empty(M, dtype=stats_dtype, device=input.device)
+    rstd = torch.empty(M, dtype=stats_dtype, device=input.device)
 
     with torch_device_fn.device(input.device):
         if N <= 128:
@@ -767,9 +773,12 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
             from flag_gems import layer_norm as hygon_layer_norm
 
             if hygon_layer_norm is layer_norm:
-                from flag_gems.runtime.backend._hygon.ops.layernorm import (
-                    layer_norm as hygon_layer_norm,
-                )
+                try:
+                    from flag_gems.runtime.backend._hygon.ops.layernorm import (
+                        layer_norm as hygon_layer_norm,
+                    )
+                except ImportError:
+                    hygon_layer_norm = _layer_norm_generic
             _hygon_layer_norm = hygon_layer_norm
         return _hygon_layer_norm(input, normalized_shape, weight, bias, eps)
     return _layer_norm_generic(input, normalized_shape, weight, bias, eps)

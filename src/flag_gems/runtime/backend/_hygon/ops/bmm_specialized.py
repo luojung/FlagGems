@@ -6,12 +6,16 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.clone import clone
 from flag_gems.runtime import torch_device_fn
 
+from ..arch import get_hygon_arch
 from . import sfno, sfno_fp32, sfno_tiled
 from .bmm import bmm as _upstream_bmm
 from .bmm import bmm_out as _upstream_bmm_out
 from .bmm.bmm import _validate_inputs
+from .bmm.strided_fp32 import try_strided_fp32_bmm
+from .mm import mm
 
 
 @triton.jit
@@ -447,6 +451,7 @@ def _use_short_matrix(a, b):
             16 <= m <= 256
             and ((k <= 16 and 16 <= n <= 256) or (16 < k <= 128 and 16 <= n <= 32))
         )
+        or (16 <= m <= 64 and 16 < k <= 32 and 32 < n <= 128)
         or (1 <= k <= 8 and 64 <= m <= 512 and 64 <= n <= 512)
         or (batch <= 4 and 64 <= m <= 512 and 16 <= n <= 64 and 128 < k <= 512)
     )
@@ -620,6 +625,10 @@ def _launch(a, b, out):
                 bm, bn_tile, bk_tile = 32, 32, 16
                 single_k = True
                 warps, stages = 2, 1
+            elif k <= 32 and m <= 64 and 32 < n <= 128:
+                bm, bn_tile, bk_tile = 16, 32, 32
+                single_k = True
+                warps, stages = 1, 1
             elif n <= 16:
                 if batch <= 8:
                     bm, bn_tile, bk_tile = 16, 16, 64
@@ -692,8 +701,75 @@ def _launch(a, b, out):
     return out
 
 
-def bmm(a, b):
-    _validate_inputs(a, b)
+def _shared_rhs_mm(a, b):
+    batch, m, k = a.shape
+    n = b.shape[2]
+    if (
+        a.dtype != torch.float32
+        or not 2 <= m <= 9
+        or batch < 256
+        or min(k, n) < 16
+        or b.stride() != (0, 1, k)
+        or a.is_neg()
+        or b.is_neg()
+        or a._is_zerotensor()
+        or b._is_zerotensor()
+    ):
+        return None
+    batch_stride, row_stride, k_stride = a.stride()
+    rows_collapsible = (
+        k_stride == 1 and batch_stride >= k and row_stride == batch * batch_stride
+    )
+    batch_contiguous = (
+        batch_stride == 1 and k_stride == batch and row_stride == k * batch
+    )
+    if batch_stride != 0 and not (rows_collapsible or batch_contiguous):
+        return None
+    with torch_device_fn.device(a.device):
+        if get_hygon_arch(a.device) != "gfx938":
+            return None
+        rhs = b.select(0, 0)
+        if batch_stride == 0:
+            result = mm(a.select(0, 0), rhs).expand(batch, m, n)
+        else:
+            # ATen linear broadcasts W.T across the batch for these inputs.
+            # Put adjacent rows in a single GEMM tile, then restore BMM order.
+            lhs = a.transpose(0, 1)
+            if batch_contiguous:
+                lhs = clone(lhs, memory_format=torch.contiguous_format)
+            result = mm(lhs.view(m * batch, k), rhs).view(m, batch, n).transpose(0, 1)
+        return clone(result, memory_format=torch.contiguous_format)
+
+
+def _single_batch_mm(a, b):
+    """Forward batch==1 FP32/BF16 BMM to 2D mm on gfx938 (avoids slow 3D bmm fallback for 3D linear)."""
+    if (
+        a.shape[0] != 1
+        or a.dtype not in (torch.float32, torch.bfloat16)
+        or a.dtype != b.dtype
+        or a.device != b.device
+        or a.shape[1] < 2
+        or a.shape[2] < 16
+        or b.shape[2] < 16
+        or a.is_neg()
+        or b.is_neg()
+        or a._is_zerotensor()
+        or b._is_zerotensor()
+    ):
+        return None
+    with torch_device_fn.device(a.device):
+        if get_hygon_arch(a.device) != "gfx938":
+            return None
+        return mm(a.squeeze(0), b.squeeze(0)).unsqueeze(0)
+
+
+def _bmm_specialized_forward(a, b):
+    result = _shared_rhs_mm(a, b)
+    if result is not None:
+        return result
+    result = _single_batch_mm(a, b)
+    if result is not None:
+        return result
     if a.dtype == torch.float32:
         if sfno_fp32.matches_real(a, b):
             return sfno_fp32.real_bmm(a, b)
@@ -701,26 +777,66 @@ def bmm(a, b):
             return sfno_tiled.real_bmm(a, b)
         if sfno.matches_real(a, b):
             return sfno.real_bmm(a, b)
-    if a.dtype == torch.complex64 and sfno.matches_complex(a, b):
-        arch = sfno_tiled.target_arch(a)
-        if arch == "gfx938" and a.storage_offset() == b.storage_offset() == 0:
-            return sfno_tiled.complex_bmm(a, b, bk=16)
-        if arch == "gfx936":
-            return sfno_tiled.complex_bmm(a, b)
-        return sfno.complex_bmm(a, b)
+    if a.dtype == torch.complex64:
+        if sfno.matches_complex(a, b):
+            arch = sfno_tiled.target_arch(a)
+            if arch == "gfx938" and a.storage_offset() == b.storage_offset() == 0:
+                return sfno_tiled.complex_bmm(a, b, bk=16)
+            if arch == "gfx936":
+                return sfno_tiled.complex_bmm(a, b)
+            return sfno.complex_bmm(a, b)
+        if sfno.matches_complex_pack_b(a, b):
+            return sfno_tiled.complex_bmm_pack_b(a, b, bk=16)
     if a.dtype in (torch.float32, torch.complex64):
         out = sfno.extension_bmm(a, b)
         if out is not None:
             return out
-    if not (_use_reduction(a, b) or _use_short_matrix(a, b)):
-        return _upstream_bmm(a, b)
-    assert (
-        a.shape[0] == b.shape[0] and a.shape[2] == b.shape[1]
-    ), "Incompatible dimensions"
-    out = torch.empty(
-        (a.shape[0], a.shape[1], b.shape[2]), device=a.device, dtype=a.dtype
-    )
-    return _launch(a, b, out)
+    if _use_reduction(a, b) or _use_short_matrix(a, b):
+        assert (
+            a.shape[0] == b.shape[0] and a.shape[2] == b.shape[1]
+        ), "Incompatible dimensions"
+        out = torch.empty(
+            (a.shape[0], a.shape[1], b.shape[2]), device=a.device, dtype=a.dtype
+        )
+        return _launch(a, b, out)
+    result = try_strided_fp32_bmm(a, b)
+    if result is not None:
+        return result
+    return _upstream_bmm(a, b)
+
+
+class _SpecializedBmmFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, b):
+        ctx.save_for_backward(a, b)
+        return _bmm_specialized_forward(a, b)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        a, b = ctx.saved_tensors
+        grad_a = (
+            _bmm_specialized_forward(grad, b.transpose(-1, -2))
+            if ctx.needs_input_grad[0]
+            else None
+        )
+        grad_b = (
+            _bmm_specialized_forward(a.transpose(-1, -2), grad)
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        return grad_a, grad_b
+
+
+def bmm(a, b):
+    _validate_inputs(a, b)
+    if (
+        torch.is_grad_enabled()
+        and (a.requires_grad or b.requires_grad)
+        and not a.is_complex()
+    ):
+        return _SpecializedBmmFunction.apply(a, b)
+    return _bmm_specialized_forward(a, b)
 
 
 def bmm_out(a, b, out):

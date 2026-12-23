@@ -29,11 +29,15 @@ from flag_gems.ops.layernorm import (
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.rowwise_moments import rowwise_cascade_moments
 
 logger = logging.getLogger(__name__)
 
 _HYGON = runtime.device.vendor_name == "hygon"
 _DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+# A mean rounding error is amplified by |mean| / std in the normalized output.
+# With a ratio of 32, one FP32 epsilon consumes about 4e-6 of the error budget.
+_FP32_MOMENTS_VAR_SCALE = 1 / (32 * 32)
 _LAUNCH_CACHE = {}
 try:
     from c_operators import allocate_layer_norm_outputs_1d as ALLOCATE_1D
@@ -345,23 +349,36 @@ def weight_bias_backward_kernel(
     col_mask = pid < N
     dY += pid[None, :]
     X += pid[None, :]
-    accW = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
-    accB = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
+    if dW is not None:
+        # The row reduction can cancel large terms even for a small final gradient.
+        dw_dtype: tl.constexpr = (
+            tl.float64 if dW.dtype.element_ty == tl.float32 else tl.float32
+        )
+        accW = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=dw_dtype)
+    if dB is not None:
+        db_dtype: tl.constexpr = (
+            tl.float64 if dB.dtype.element_ty == tl.float32 else tl.float32
+        )
+        accB = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=db_dtype)
+
     for off in range(0, M, BLOCK_ROW_SIZE):
         rows = off + tl.arange(0, BLOCK_ROW_SIZE)[:, None]
         row_mask = rows < M
         mask = row_mask & col_mask[None, :]
-        dy = tl.load(dY + rows * N, mask, other=0).to(tl.float32)
-        x = tl.load(X + rows * N, mask, other=0).to(tl.float32)
-        mean = tl.load(Mean + rows, mask=row_mask, other=0).to(tl.float32)
-        rstd = tl.load(Rstd + rows, mask=row_mask, other=0).to(tl.float32)
-        x = tl.where(mask, x - mean, 0.0)
-        accW += dy * x * rstd
-        accB += dy
-    if dW:
+        dy = tl.load(dY + rows * N, mask, other=0)
+        if dW is not None:
+            x = tl.load(X + rows * N, mask, other=0).to(dw_dtype)
+            mean = tl.load(Mean + rows, mask=row_mask, other=0).to(dw_dtype)
+            rstd = tl.load(Rstd + rows, mask=row_mask, other=0).to(dw_dtype)
+            centered = tl.where(mask, x - mean, 0.0)
+            accW += dy.to(dw_dtype) * centered * rstd
+        if dB is not None:
+            accB += dy.to(db_dtype)
+
+    if dW is not None:
         dw = tl.sum(accW, axis=0)
         tl.store(dW + pid, dw, mask=col_mask)
-    if dB:
+    if dB is not None:
         db = tl.sum(accB, axis=0)
         tl.store(dB + pid, db, mask=col_mask)
 
@@ -462,10 +479,17 @@ def _ln_bwd_fused_columns(
     x = tl.load(X + rows[:, None] * N + cols[None, :], mask, other=0).to(tl.float32)
     xhat = (x - mean[:, None]) * rstd[:, None]
     if dW is not None:
-        dw = tl.sum(dy * xhat, 0)
+        dw_dtype: tl.constexpr = (
+            tl.float64 if dW.dtype.element_ty == tl.float32 else tl.float32
+        )
+        centered = x.to(dw_dtype) - mean[:, None].to(dw_dtype)
+        dw = tl.sum(dy.to(dw_dtype) * centered * rstd[:, None].to(dw_dtype), 0)
         tl.store(dW + cols, dw, col_mask)
     if dB is not None:
-        db = tl.sum(dy, 0)
+        db_dtype: tl.constexpr = (
+            tl.float64 if dB.dtype.element_ty == tl.float32 else tl.float32
+        )
+        db = tl.sum(dy.to(db_dtype), 0)
         tl.store(dB + cols, db, col_mask)
     if dX is not None:
         part = tl.arange(0, TILE_PART)
@@ -516,6 +540,7 @@ def _layer_norm_forward(input, normalized_shape, weight=None, bias=None, eps=1e-
             MOMENTS_N=N,
             MOMENTS_DEPTH=depth,
             MOMENTS_STACK=triton.next_power_of_2(depth),
+            MOMENTS_VAR_SCALE=_FP32_MOMENTS_VAR_SCALE,
             enable_fp_fusion=False,
         )
     with torch_device_fn.device(input.device):
@@ -749,66 +774,105 @@ def _strided_row_layer_norm(
     tl.store(Rstd + row, rstd)
 
 
-@triton.jit
-def _tiled_layer_norm(
+@triton.jit(do_not_specialize=["eps"])
+def _tiled_layer_norm_fp32(
     X,
     W,
     B,
     Y,
     Mean,
     Rstd,
-    EPS,
+    eps,
     M: tl.constexpr,
     N: tl.constexpr,
-    BLOCK: tl.constexpr,
-    ROWS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    LEADING_SHAPE: tl.constexpr,
+    LEADING_STRIDE: tl.constexpr,
     TRANSPOSED: tl.constexpr,
+    MOMENTS_DEPTH: tl.constexpr,
+    MOMENTS_STACK: tl.constexpr,
+    MOMENTS_VAR_SCALE: tl.constexpr,
 ):
-    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
-    col = tl.arange(0, BLOCK)
-    valid = (row[:, None] < M) & (col[None, :] < N)
-    offsets = row[:, None] * N + col[None, :]
+    row = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    col = tl.arange(0, BLOCK_N)
+    row_valid = row < M
+    col_valid = col < N
+    valid = row_valid[:, None] & col_valid[None, :]
+    output_offsets = row[:, None] * N + col[None, :]
+    column_stride: tl.constexpr = M if TRANSPOSED else 1
     if TRANSPOSED:
-        # The physical layout is [N, M]. Read adjacent rows together and
-        # transpose the tile on chip, keeping the public output contiguous.
+        # Load adjacent physical rows together, then transpose within the CTA.
+        row_offsets = row
         x = tl.trans(
             tl.load(
                 X + col[:, None] * M + row[None, :],
-                (col[:, None] < N) & (row[None, :] < M),
+                col_valid[:, None] & row_valid[None, :],
                 other=0.0,
             )
         )
     else:
-        x = tl.load(X + offsets, valid, other=0.0, cache_modifier=".cg")
-    if W is not None:
-        weight = tl.load(W + col, col < N, other=1.0)
-    if B is not None:
-        bias = tl.load(B + col, col < N, other=0.0)
+        if len(LEADING_SHAPE) == 0:
+            row_offsets = row * N
+        else:
+            remaining = row
+            row_offsets = tl.full((BLOCK_M,), 0, tl.int32)
+            for dim in tl.static_range(len(LEADING_SHAPE) - 1, -1, -1):
+                row_offsets += (remaining % LEADING_SHAPE[dim]) * LEADING_STRIDE[dim]
+                remaining //= LEADING_SHAPE[dim]
+        x = tl.load(
+            X + row_offsets[:, None] + col[None, :],
+            valid,
+            other=0.0,
+            cache_modifier=".cg",
+        )
 
+    x = x.to(tl.float32)
     mean = tl.sum(x, 1) / N
     centered = x - mean[:, None]
-    var = tl.sum(tl.where(col[None, :] < N, centered * centered, 0.0), 1) / N
-    inv = tl.rsqrt(var + EPS)
-    out = centered * inv[:, None]
+    variance = tl.sum(tl.where(col_valid[None, :], centered * centered, 0.0), 1) / N
+    # Use the existing cascade for ill-conditioned rows at their original strides.
+    refine = row_valid & (
+        (variance < mean * mean * MOMENTS_VAR_SCALE)
+        | (variance != variance)
+        | (tl.abs(mean) == float("inf"))
+    )
+    if tl.sum(refine.to(tl.int32), 0) > 0:
+        stable_mean, stable_variance = rowwise_cascade_moments(
+            X,
+            row_offsets,
+            refine,
+            N,
+            MOMENTS_DEPTH,
+            MOMENTS_STACK,
+            COLUMN_STRIDE=column_stride,
+            ROWS_ARE_OFFSETS=True,
+        )
+        mean = tl.where(refine, stable_mean, mean)
+        variance = tl.where(refine, stable_variance, variance)
+
+    rstd = tl.math.rsqrt(variance + eps)
+    out = (x - mean[:, None]) * rstd[:, None]
     if W is not None:
-        out = out * weight[None, :]
+        out *= tl.load(W + col, col_valid, other=1.0)[None, :]
     if B is not None:
-        out = out + bias[None, :]
-    tl.store(Y + offsets, out, valid, cache_modifier=".cs")
-    tl.store(Mean + row, mean, row < M)
-    tl.store(Rstd + row, inv, row < M)
+        out += tl.load(B + col, col_valid, other=0.0)[None, :]
+    tl.store(Y + output_offsets, out, valid, cache_modifier=".cs")
+    tl.store(Mean + row, mean, row_valid)
+    tl.store(Rstd + row, rstd, row_valid)
 
 
-def _tile_config(input, normalized_shape, weight, bias):
+def _fp32_tile_config(input, normalized_shape, weight, bias):
     if (
         not _HYGON
         or input.device.type not in ("cuda", "flagos", "privateuseone")
-        or input.dtype != torch.float32
         or len(normalized_shape) != 1
         or input.ndim < 1
+        or input.ndim > 8
         or input.shape[-1] != normalized_shape[0]
-        or not 128 <= normalized_shape[0] <= 8192
+        or not 16 <= normalized_shape[0] <= 8192
         or not 0 < input.numel() < 2**31
+        or input.is_neg()
     ):
         return None
     n = normalized_shape[0]
@@ -817,31 +881,54 @@ def _tile_config(input, normalized_shape, weight, bias):
         if affine is not None and (
             affine.shape != (n,)
             or affine.stride(0) != 1
-            or affine.dtype != input.dtype
+            or affine.dtype != torch.float32
             or affine.device != input.device
+            or affine.is_neg()
         ):
             return None
 
-    # Return rows per program, wavefronts, and physical transpose flag.
-    if not input.is_contiguous():
-        if m < 256 or n > 512 or input.stride(-1) != m:
+    contiguous = input.is_contiguous()
+    if n < 32 and (contiguous or input.stride(-1) != 1):
+        return None
+    if not contiguous:
+        if m >= 256 and input.stride(-1) == m and n <= 512:
+            step = 1
+            for size, stride in zip(
+                reversed(input.shape[:-1]), reversed(input.stride()[:-1])
+            ):
+                if size > 1 and stride != step:
+                    return None
+                step *= size
+            if 64 <= n <= 128 and m >= 65536:
+                # Amortize the in-block transpose over more physical rows.
+                # Use two waves for the FP32 shared-memory transpose.
+                if input.dtype == torch.float32:
+                    return 32, 2, True
+                return 64, 4, True
+            return (4 if n <= 256 else 8), 1, True
+        if input.stride(-1) != 1 or n > 1024:
             return None
-        # Check that all leading dimensions can be folded into a dense axis.
-        step = 1
-        for size, stride in zip(
-            reversed(input.shape[:-1]), reversed(input.stride()[:-1])
-        ):
-            if size > 1 and stride != step:
-                return None
-            step *= size
-        return (4 if n <= 256 else 8), 1, True
-    if n <= 256 and m >= 1024:
-        return (8 if n == 128 else 4), 1, False
+        last_offset = sum(
+            (size - 1) * stride for size, stride in zip(input.shape, input.stride())
+        )
+        if last_offset >= 2**31:
+            return None
+        # Load short permuted batches directly instead of copying them first.
+        if m < 512:
+            return 1, 1, False
+        return (4 if n <= 512 else 2), 1, False
+
+    if n <= 128 and m >= 1024:
+        return 8, 1, False
+    if n <= 512 and m >= 1024:
+        return 4, 1, False
     if 512 < n <= 1024 and m >= 1024:
         return 2, 1, False
-    if 2048 < n <= 4096 and m >= 256:
+    if 1024 < n <= 2048 and m >= 4096:
         return 2, 4, False
-    if n > 4096 and m >= 256 and weight is not None:
+    if 2048 < n <= 4096 and m >= 32:
+        return (1, 4, False) if (n < 3072 or m < 256) else (2, 4, False)
+    if n > 4096 and m >= 256:
         return 1, 8, False
     return None
 
@@ -867,6 +954,45 @@ def _can_use_strided(input, normalized_shape, weight, bias):
     return True
 
 
+def _launch_tiled_layer_norm(input, normalized_shape, weight, bias, eps, config):
+    rows, waves, transposed = config
+    n = normalized_shape[0]
+    m = input.numel() // n
+    leading_shape, leading_stride = (), ()
+    if not transposed and not input.is_contiguous():
+        leading_shape, leading_stride = tuple(input.shape[:-1]), input.stride()[:-1]
+    depth = max(1, (triton.cdiv(n // 8, 16) - 1).bit_length())
+    moments_var_scale = (
+        _FP32_MOMENTS_VAR_SCALE
+        if input.dtype == torch.float32
+        else 1.1920928955078125e-7
+    )
+    out, mean, rstd = ALLOCATE_1D(input)
+    with torch_device_fn.device(input.device):
+        _tiled_layer_norm_fp32[(triton.cdiv(m, rows),)](
+            input,
+            weight,
+            bias,
+            out,
+            mean,
+            rstd,
+            eps,
+            m,
+            n,
+            rows,
+            triton.next_power_of_2(n),
+            leading_shape,
+            leading_stride,
+            transposed,
+            depth,
+            triton.next_power_of_2(depth),
+            moments_var_scale,
+            num_warps=waves,
+            enable_fp_fusion=False,
+        )
+    return out, mean, rstd
+
+
 def native_layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     logger.debug("GEMS_HYGON NATIVE_LAYER_NORM")
     # Leave compiler/subclass dispatch on the original implementation. The
@@ -878,6 +1004,29 @@ def native_layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5)
         or (bias is not None and type(bias) is not torch.Tensor)
     ):
         return _generic_native(input, normalized_shape, weight, bias, eps)
+    if input.dtype == torch.float32:
+        config = _fp32_tile_config(input, normalized_shape, weight, bias)
+        if config is None:
+            return _generic_native(input, normalized_shape, weight, bias, eps)
+        logger.debug("GEMS_HYGON LAYERNORM_TILED_FP32")
+        return _launch_tiled_layer_norm(
+            input, normalized_shape, weight, bias, eps, config
+        )
+    if (
+        input.dtype == torch.bfloat16
+        and len(normalized_shape) == 1
+        and 64 <= normalized_shape[0] <= 128
+        and (weight is not None or bias is not None)
+    ):
+        config = _fp32_tile_config(input, normalized_shape, weight, bias)
+        if config is not None and (
+            input.is_contiguous()
+            or (config[2] and input.numel() // normalized_shape[0] >= 65536)
+        ):
+            logger.debug("GEMS_HYGON LAYERNORM_TILED_BF16_AFFINE_FP32")
+            return _launch_tiled_layer_norm(
+                input, normalized_shape, weight, bias, eps, config
+            )
     # Materialize logical negative values before passing storage to Triton.
     if input.is_neg():
         input = input.resolve_neg()
@@ -885,33 +1034,6 @@ def native_layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5)
         weight = weight.resolve_neg()
     if bias is not None and bias.is_neg():
         bias = bias.resolve_neg()
-    if input.dtype == torch.float32:
-        tile = _tile_config(input, normalized_shape, weight, bias)
-        if tile is None:
-            return _generic_native(input, normalized_shape, weight, bias, eps)
-        rows, waves, transposed = tile
-        n = normalized_shape[0]
-        m = input.numel() // n
-        out, mean, rstd = ALLOCATE_1D(input)
-        with torch_device_fn.device(input.device):
-            _tiled_layer_norm[(triton.cdiv(m, rows),)](
-                input,
-                weight,
-                bias,
-                out,
-                mean,
-                rstd,
-                eps,
-                m,
-                n,
-                triton.next_power_of_2(n),
-                rows,
-                transposed,
-                num_warps=waves,
-                enable_fp_fusion=False,
-            )
-        return out, mean, rstd
-
     device, dtype = input.device, input.dtype
     shape, stride = input.shape, input.stride()
     wmeta = (
