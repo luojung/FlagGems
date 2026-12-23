@@ -870,7 +870,7 @@ def _fp32_tile_config(input, normalized_shape, weight, bias):
         or input.ndim < 1
         or input.ndim > 8
         or input.shape[-1] != normalized_shape[0]
-        or not 32 <= normalized_shape[0] <= 8192
+        or not 16 <= normalized_shape[0] <= 8192
         or not 0 < input.numel() < 2**31
         or input.is_neg()
     ):
@@ -888,10 +888,10 @@ def _fp32_tile_config(input, normalized_shape, weight, bias):
             return None
 
     contiguous = input.is_contiguous()
+    if n < 32 and (contiguous or input.stride(-1) != 1):
+        return None
     if not contiguous:
-        if m < 256:
-            return None
-        if input.stride(-1) == m and n <= 512:
+        if m >= 256 and input.stride(-1) == m and n <= 512:
             step = 1
             for size, stride in zip(
                 reversed(input.shape[:-1]), reversed(input.stride()[:-1])
@@ -906,13 +906,16 @@ def _fp32_tile_config(input, normalized_shape, weight, bias):
                     return 32, 2, True
                 return 64, 4, True
             return (4 if n <= 256 else 8), 1, True
-        if input.stride(-1) != 1 or n > 1024 or m < 512:
+        if input.stride(-1) != 1 or n > 1024:
             return None
         last_offset = sum(
             (size - 1) * stride for size, stride in zip(input.shape, input.stride())
         )
         if last_offset >= 2**31:
             return None
+        # Load short permuted batches directly instead of copying them first.
+        if m < 512:
+            return 1, 1, False
         return (4 if n <= 512 else 2), 1, False
 
     if n <= 128 and m >= 1024:
