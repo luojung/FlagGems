@@ -18,14 +18,3 @@ def lookup(name, device):
     from .tables import read_table
 
     return torch.from_numpy(read_table(Path(TABLE_DIR), name)).to(device)
-
-
-def register_backward(convolution_backward, embedding_dense_backward):
-    """R9 has no FlagGems bridge for these two Boxing entries."""
-    global _backward_lib
-    # SpecOpRegistrar also loads the backend under a short module name.
-    # Keep the library alive for the lifetime of the selected profile.
-    lib = torch.library.Library("aten", "IMPL", "PrivateUse1")
-    lib.impl("convolution_backward", convolution_backward)
-    lib.impl("embedding_dense_backward", embedding_dense_backward)
-    _backward_lib = lib

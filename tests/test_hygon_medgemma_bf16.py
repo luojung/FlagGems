@@ -58,6 +58,9 @@ def test_r9_legacy_lift(initial_shape):
     y = aten.lift.out(src, out=out)
     assert y.data_ptr() == out.data_ptr()
     torch.testing.assert_close(out.cpu(), x, rtol=0, atol=0)
+    wrong_dtype = torch.empty(x.shape, device=src.device, dtype=torch.int32)
+    with pytest.raises(RuntimeError):
+        aten.lift.out(src, out=wrong_dtype)
 
 
 @pytest.mark.mm

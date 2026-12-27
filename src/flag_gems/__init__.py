@@ -3297,6 +3297,11 @@ if _FLAGOS_HYGON and os.environ.get("FLAGGEMS_HYGON_BF16_TABLES"):
     from flag_gems.runtime.backend._hygon.r9_compat import lift, lift_out
 
     _FULL_CONFIG = _FULL_CONFIG + (("lift", lift), ("lift.out", lift_out))
+    # The R9 bridge drops the out argument of lift.out and has no FlagGems
+    # path for these two backward calls. Use the same registered functions.
+    aten_lib.impl("lift.out", lift_out, "PrivateUse1")
+    aten_lib.impl("convolution_backward", convolution_backward, "PrivateUse1")
+    aten_lib.impl("embedding_dense_backward", embedding_dense_backward, "PrivateUse1")
 
 # Cache mapping from function name -> list of _FULL_CONFIG entries for quick lookup
 FULL_CONFIG_BY_FUNC = {}

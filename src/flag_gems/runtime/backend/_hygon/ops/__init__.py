@@ -478,11 +478,6 @@ if precision.ENABLED:
     softmax = attention_ops.softmax
     softmax_backward = attention_ops.softmax_backward
 
-    # Attention also imports this package by its full name. Only the module
-    # loaded by SpecOpRegistrar owns the R9 PrivateUse1 registrations.
-    if __name__ == "_hygon.ops":
-        precision.register_backward(convolution_backward, embedding_dense_backward)
-
 __all__ = [
     "_adaptive_avg_pool2d_backward",
     "_adaptive_avg_pool3d_backward",
