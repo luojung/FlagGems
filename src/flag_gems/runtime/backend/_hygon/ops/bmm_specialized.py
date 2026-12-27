@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Small batched reductions and short-K MMAC tiles without padding every batch."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -10,12 +12,14 @@ from flag_gems.ops.clone import clone
 from flag_gems.runtime import torch_device_fn
 
 from ..arch import get_hygon_arch
-from . import sfno, sfno_fp32, sfno_tiled
+from . import precision, sfno, sfno_fp32, sfno_tiled
 from .bmm import bmm as _upstream_bmm
 from .bmm import bmm_out as _upstream_bmm_out
 from .bmm.bmm import _validate_inputs
 from .bmm.strided_fp32 import try_strided_fp32_bmm
 from .mm import mm
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -764,6 +768,12 @@ def _single_batch_mm(a, b):
 
 
 def _bmm_specialized_forward(a, b):
+    if precision.ENABLED:
+        from .precision.matmul import projection
+
+        result = projection(a, b)
+        if result is not None:
+            return result
     result = _shared_rhs_mm(a, b)
     if result is not None:
         return result
@@ -829,6 +839,7 @@ class _SpecializedBmmFunction(torch.autograd.Function):
 
 
 def bmm(a, b):
+    logger.debug("GEMS_HYGON BMM")
     _validate_inputs(a, b)
     if (
         torch.is_grad_enabled()

@@ -1,6 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -9,6 +11,9 @@ from flag_gems.ops.mean import mean_dim as general_mean_dim
 from flag_gems.runtime import torch_device_fn
 
 from ..arch import get_hygon_arch
+from . import precision
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -90,6 +95,13 @@ def _fast_layout(inp, dim, dtype):
 
 
 def mean_dim(inp, dim=None, keepdim=False, *, dtype=None):
+    logger.debug("GEMS_HYGON MEAN_DIM")
+    if precision.ENABLED:
+        from .precision.reductions import aligned_mean
+
+        result = aligned_mean(inp, dim, keepdim, dtype)
+        if result is not None:
+            return result
     layout = _fast_layout(inp, dim, dtype)
     if layout is None or get_hygon_arch(inp.device) != "gfx938":
         return general_mean_dim(inp, dim, keepdim, dtype=dtype)

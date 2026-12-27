@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Grouped GEMM, FP32/BF16 MMAC, Split-K, and vector reductions for Hygon addmm."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -10,11 +12,14 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
 from ..arch import get_hygon_arch, is_hygon_mmac_arch
+from . import precision
 from .addmm import addmm as _upstream_addmm
 from .addmm import addmm_out as _upstream_addmm_out
 from .addmm.addmm import _validate_addmm_shapes
 from .addmm.precision import use_precise_vector
 from .mmac_gfx938_gluon import try_gluon_bf16_nt_addmm, try_gluon_fp32_nt_addmm
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -1675,9 +1680,16 @@ def _inputs_contract_ok(bias, a, b, alpha, beta):
 
 
 def addmm(bias, a, b, *, beta=1, alpha=1):
+    logger.debug("GEMS_HYGON ADDMM")
     if not _inputs_contract_ok(bias, a, b, alpha, beta):
         return _upstream_addmm(bias, a, b, beta=beta, alpha=alpha)
     m, n, _ = _validate_addmm_shapes(bias, a, b)
+    if precision.ENABLED and alpha == 1 and beta == 1:
+        from .precision.matmul import projection
+
+        result = projection(a, b, bias)
+        if result is not None:
+            return result
     if bias.dtype == torch.float32 and use_precise_vector(a, b):
         return _upstream_addmm(bias, a, b, beta=beta, alpha=alpha)
     if not _eligible(a, b, alpha, beta):

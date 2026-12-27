@@ -13,6 +13,7 @@
 # limitations under the License.
 
 # ruff: noqa: F405
+import os
 import warnings
 
 import torch
@@ -3289,6 +3290,13 @@ if vendor_name == "kunlunxin":
         ("round.decimals_out", round_out),
         ("round_.decimals", round_),
     )
+
+# The pinned Torch-FL R9 dispatch table still routes these two names to
+# FlagGems. Keep them local to the opt-in R9 profile.
+if _FLAGOS_HYGON and os.environ.get("FLAGGEMS_HYGON_BF16_TABLES"):
+    from flag_gems.runtime.backend._hygon.r9_compat import lift, lift_out
+
+    _FULL_CONFIG = _FULL_CONFIG + (("lift", lift), ("lift.out", lift_out))
 
 # Cache mapping from function name -> list of _FULL_CONFIG entries for quick lookup
 FULL_CONFIG_BY_FUNC = {}

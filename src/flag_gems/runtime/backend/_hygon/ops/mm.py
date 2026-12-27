@@ -27,6 +27,7 @@ from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 
 from ..arch import is_hygon_mmac_arch
+from . import precision
 
 logger = logging.getLogger(__name__)
 
@@ -380,6 +381,7 @@ _GFX938_FP64_SHORT_ROWS = {
 
 def mm(a, b):
     """Hygon GEMM with native-stride kernels and selected BF16 launches."""
+    logger.debug("GEMS_HYGON MM")
     assert a.ndim == 2 and b.ndim == 2, "mm expects matrices"
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
     a_dtype = a.dtype
@@ -402,6 +404,12 @@ def mm(a, b):
         or (k - 1) * s_b0 + (n - 1) * s_b1 > _INT32_MAX
     ):
         return _mm_default(a, b)
+    if precision.ENABLED:
+        from .precision.matmul import projection
+
+        result = projection(a, b)
+        if result is not None:
+            return result
     if not _MM_DISPATCH_LOADED:
         _ensure_mm_dispatch()
     if _MM_ARCH == "gfx938" and a_dtype == torch.bfloat16:

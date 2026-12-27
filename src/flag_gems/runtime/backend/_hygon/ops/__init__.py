@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from . import precision
 from ._adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
 from ._adaptive_avg_pool3d_backward import _adaptive_avg_pool3d_backward
 from ._amp_foreach_non_finite_check_and_unscale_ import (
@@ -459,6 +460,28 @@ from .weight_norm import (  # noqa: F401
     weight_norm_interface_backward,
 )
 from .zeros import zero_
+
+# Use the standard vendor registry for the generically registered kernels.
+if precision.ENABLED:
+    from .precision import adam
+    from .precision import convolution as patch_ops
+    from .precision import embedding, reductions
+    from .precision import softmax as attention_ops
+
+    addcdiv_ = adam.addcdiv_
+    addcmul_ = adam.addcmul_
+    convolution_backward = patch_ops.convolution_backward
+    embedding_dense_backward = embedding.embedding_dense_backward
+    sum = reductions.sum
+    log_softmax = attention_ops.log_softmax
+    log_softmax_backward = attention_ops.log_softmax_backward
+    softmax = attention_ops.softmax
+    softmax_backward = attention_ops.softmax_backward
+
+    # Attention also imports this package by its full name. Only the module
+    # loaded by SpecOpRegistrar owns the R9 PrivateUse1 registrations.
+    if __name__ == "_hygon.ops":
+        precision.register_backward(convolution_backward, embedding_dense_backward)
 
 __all__ = [
     "_adaptive_avg_pool2d_backward",

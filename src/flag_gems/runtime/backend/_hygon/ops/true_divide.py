@@ -36,6 +36,8 @@ import triton.language as tl
 from torch._prims_common import is_non_overlapping_and_dense
 from triton.language.extra.hip import libdevice
 
+from . import precision
+
 """Bounded compiled-code cache using public Triton launchers.
 
 Only argument type, alignment and scalar metadata specialize code; tensor data
@@ -682,6 +684,12 @@ def _has_complex(a, b):
 
 def true_divide(self, other, out=None):
     logger.debug("GEMS_HYGON TRUE_DIVIDE")
+    if precision.ENABLED and out is None and isinstance(self, torch.Tensor):
+        from .precision.reductions import expanded_division
+
+        result = expanded_division(self, other)
+        if result is not None:
+            return result
     if _has_complex(self, other):
         # Complex division needs the CROSS-kernel path (real/imag parts) and
         # ATen zero-denominator semantics; the flat real specialisation below

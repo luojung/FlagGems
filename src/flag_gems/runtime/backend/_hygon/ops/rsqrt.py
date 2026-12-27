@@ -21,6 +21,8 @@ import triton.language as tl
 from flag_gems.ops.rsqrt import rsqrt as generic_rsqrt
 from flag_gems.runtime import torch_device_fn
 
+from . import precision
+
 logger = logging.getLogger(__name__)
 
 
@@ -46,6 +48,11 @@ def _rsqrt_kernel(input_ptr, output_ptr, N: tl.constexpr, BLOCK: tl.constexpr):
 
 def rsqrt(A):
     logger.debug("GEMS_HYGON RSQRT")
+    if precision.ENABLED:
+        from .precision.reductions import invsqrt, statistics
+
+        if statistics(A):
+            return invsqrt(A)
     n = A.numel()
     if (
         A.dtype != torch.float32

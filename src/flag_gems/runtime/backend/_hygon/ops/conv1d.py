@@ -13,6 +13,8 @@
 # limitations under the License.
 
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -20,6 +22,10 @@ import triton.language as tl
 from flag_gems.ops.conv1d import conv1d as generic_conv1d
 from flag_gems.ops.convolution import convolution as generic_convolution
 from flag_gems.runtime import torch_device_fn
+
+from . import precision
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -201,6 +207,23 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
 def convolution(
     input, weight, bias, stride, padding, dilation, transposed, output_padding, groups
 ):
+    logger.debug("GEMS_HYGON CONVOLUTION")
+    if precision.ENABLED:
+        from .precision.convolution import patch_forward
+
+        result = patch_forward(
+            input,
+            weight,
+            bias,
+            stride,
+            padding,
+            dilation,
+            transposed,
+            output_padding,
+            groups,
+        )
+        if result is not None:
+            return result
     if not transposed and _number(output_padding) == 0:
         result = _depthwise(
             input,

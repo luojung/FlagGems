@@ -21,6 +21,8 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
 
+from . import precision
+
 logger = logging.getLogger(__name__)
 
 
@@ -163,7 +165,13 @@ def lerp_scalar(input, end, weight):
 
 
 def lerp_scalar_(input, end, weight):
-    logger.debug("GEMS_HYGON LERP_INPLACE_TENSOR")
+    logger.debug("GEMS_HYGON LERP_SCALAR_")
+    if precision.ENABLED:
+        from .precision.adam import lerp_update
+
+        result = lerp_update(input, end, weight)
+        if result is not None:
+            return result
     if weight < 0.5:
         return lerp_scalar_kernel_head(input, end, weight, out0=input)
     else:

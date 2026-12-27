@@ -21,6 +21,8 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
+from . import precision
+
 logger = logging.getLogger(__name__)
 erf = tl_extra_shim.erf
 exp = tl_extra_shim.exp
@@ -245,6 +247,18 @@ def gelu(A, *, approximate="none"):
 
 def gelu_backward(grad_output, self, *, approximate="none"):
     logger.debug("GEMS_HYGON GELU_BACKWARD")
+    if (
+        precision.ENABLED
+        and approximate == "tanh"
+        and self.device.type == "flagos"
+        and self.dtype == grad_output.dtype == torch.bfloat16
+        and self.device == grad_output.device
+        and self.shape == grad_output.shape
+        and tuple(self.shape) in ((1, 4096, 4304), (1, 512, 10240))
+    ):
+        from .precision.reductions import gelu_grad
+
+        return gelu_grad(grad_output, self)
     if (
         _can_use_contiguous_path(self)
         and grad_output.is_contiguous()

@@ -19,6 +19,8 @@ import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
+from . import precision
+
 logger = logging.getLogger(__name__)
 _pow = tl_extra_shim.pow
 
@@ -57,6 +59,12 @@ def pow_func_tensor_scalar(x, exponent):
 
 def pow_tensor_scalar(A, exponent):
     logger.debug("GEMS_HYGON POW_TENSOR_SCALAR")
+    if precision.ENABLED and isinstance(exponent, (int, float)):
+        from .precision.reductions import rms_power
+
+        result = rms_power(A, exponent)
+        if result is not None:
+            return result
     return pow_func_tensor_scalar(A, exponent)
 
 

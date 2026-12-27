@@ -31,6 +31,8 @@ from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.rowwise_moments import rowwise_cascade_moments
 
+from . import precision
+
 logger = logging.getLogger(__name__)
 
 _HYGON = runtime.device.vendor_name == "hygon"
@@ -605,7 +607,22 @@ def layer_norm_backward(
     bias=None,
     output_mask=None,
 ):
-    logger.debug("GEMS_HYGON LAYERNORM_BACKWARD")
+    logger.debug("GEMS_HYGON LAYER_NORM_BACKWARD")
+
+    if precision.ENABLED and (output_mask is None or all(output_mask)):
+        from .precision import layer_norm as ordered
+
+        if (
+            ordered.supports(input, normalized_shape, weight, bias)
+            and grad_out.shape == input.shape
+            and grad_out.dtype == input.dtype
+            and grad_out.device == mean.device == rstd.device == input.device
+            and mean.shape == rstd.shape == (1, 4096, 1)
+            and mean.dtype == rstd.dtype == input.dtype
+            and mean.is_contiguous()
+            and rstd.is_contiguous()
+        ):
+            return ordered.backward(grad_out, input, mean, rstd, weight)
 
     grad_out = grad_out.contiguous()
     input = input.contiguous()
@@ -992,6 +1009,11 @@ def _launch_tiled_layer_norm(input, normalized_shape, weight, bias, eps, config)
 
 def native_layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     logger.debug("GEMS_HYGON NATIVE_LAYER_NORM")
+    if precision.ENABLED and eps == 1e-6:
+        from .precision import layer_norm as ordered
+
+        if ordered.supports(input, normalized_shape, weight, bias):
+            return ordered.layer_norm(input, weight, bias)
     # Leave compiler/subclass dispatch on the original implementation. The
     # prepared eager launch assumes concrete metadata and ordinary Tensors.
     if (

@@ -23,6 +23,8 @@ from flag_gems.ops.sum import sum_kernel_1, sum_kernel_2
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
+from . import precision
+
 logger = logging.getLogger(__name__)
 
 
@@ -164,6 +166,14 @@ def _unrolled_rows_config(n, m, dtype):
 def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
     """Specialize boolean and short rows, trailing pairs and one long row."""
     dims = [dim] if isinstance(dim, int) else dim
+    if precision.ENABLED:
+        from .precision.reductions import aligned_sum
+
+        logger.debug("GEMS_HYGON SUM_DIM")
+
+        result = aligned_sum(inp, dims, keepdim, dtype)
+        if result is not None:
+            return result
     if (
         inp.ndim > 0
         and isinstance(dims, (list, tuple))
