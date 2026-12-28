@@ -38,7 +38,9 @@ def mean_kernel_1(
     BLOCK_SIZE: tl.constexpr,
 ):
     # accumulation dtype
-    if tl.constexpr(inp.dtype.element_ty == tl.float16) or tl.constexpr(
+    if tl.constexpr(mid.dtype.element_ty == tl.float64):
+        cdtype = tl.float64
+    elif tl.constexpr(inp.dtype.element_ty == tl.float16) or tl.constexpr(
         inp.dtype.element_ty == tl.bfloat16
     ):
         cdtype = tl.float32
@@ -129,7 +131,9 @@ def mean_dim_kernel_non_inner_vec(
 ):
     # Determine accumulation and load behavior
     input_dtype = input_ptr.dtype.element_ty
-    if tl.constexpr(input_dtype == tl.float16) or tl.constexpr(
+    if tl.constexpr(output_ptr.dtype.element_ty == tl.float64):
+        ACC_DTYPE = tl.float64
+    elif tl.constexpr(input_dtype == tl.float16) or tl.constexpr(
         input_dtype == tl.bfloat16
     ):
         ACC_DTYPE = tl.float32
@@ -183,7 +187,9 @@ def mean_dim_kernel_non_inner(
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
     # accumulation dtype
-    if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
+    if tl.constexpr(output_ptr.dtype.element_ty == tl.float64):
+        cdtype = tl.float64
+    elif tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
         input_ptr.dtype.element_ty == tl.bfloat16
     ):
         cdtype = tl.float32
@@ -234,7 +240,9 @@ def mean_dim_kernel_inner(
     TILE_N: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
-    if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
+    if tl.constexpr(output_ptr.dtype.element_ty == tl.float64):
+        cdtype = tl.float64
+    elif tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
         input_ptr.dtype.element_ty == tl.bfloat16
     ):
         cdtype = tl.float32
@@ -287,7 +295,9 @@ def mean_dim_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    if tl.constexpr(inp.dtype.element_ty == tl.float16) or tl.constexpr(
+    if tl.constexpr(out.dtype.element_ty == tl.float64):
+        cdtype = tl.float64
+    elif tl.constexpr(inp.dtype.element_ty == tl.float16) or tl.constexpr(
         inp.dtype.element_ty == tl.bfloat16
     ):
         cdtype = tl.float32
@@ -304,7 +314,7 @@ def mean_dim_kernel(
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
 
         a = tl.load(inp + cols, mask, other=0).to(cdtype)
         _sum += a

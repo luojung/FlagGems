@@ -814,6 +814,63 @@ def _small_contiguous_bmm(
     regular._native_dot(A, B, Out, M, N, K, 1, 32, TN, 64, 2)
 
 
+@libentry(cache_binding=True)
+@triton.jit
+def _medium_contiguous_bmm(
+    A,
+    B,
+    Out,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    TK: tl.constexpr,
+    EVEN_MN: tl.constexpr,
+    EVEN_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    batch = tl.program_id(1).to(tl.int64)
+    gm = tl.cdiv(M, 128)
+    gn = tl.cdiv(N, 128)
+    first = pid // (4 * gn) * 4
+    gs = tl.minimum(4, gm - first)
+    m0 = (first + pid % (4 * gn) % gs) * 128
+    n0 = pid % (4 * gn) // gs * 128
+    rm = m0 + tl.arange(0, 128)
+    rn = n0 + tl.arange(0, 128)
+    rk = tl.arange(0, TK)
+    tl.multiple_of(rm, 16)
+    tl.multiple_of(rn, 16)
+    tl.multiple_of(rk, 16)
+    acc = tl.zeros((128, 128), tl.float32)
+    a_base = A + batch * M * K + rm[:, None].to(tl.int64) * K
+    b_base = B + batch * K * N + rn[None, :]
+    for off in tl.range(0, K, TK, num_stages=2, loop_unroll_factor=1):
+        kk = off + rk
+        if EVEN_MN and EVEN_K:
+            av = tl.load(a_base + kk[None, :])
+            bv = tl.load(b_base + kk[:, None].to(tl.int64) * N)
+        elif EVEN_MN:
+            km = kk < K
+            av = tl.load(a_base + kk[None, :], km[None, :], other=0.0)
+            bv = tl.load(b_base + kk[:, None].to(tl.int64) * N, km[:, None], other=0.0)
+        else:
+            km = kk < K
+            av = tl.load(
+                a_base + kk[None, :], (rm[:, None] < M) & km[None, :], other=0.0
+            )
+            bv = tl.load(
+                b_base + kk[:, None].to(tl.int64) * N,
+                km[:, None] & (rn[None, :] < N),
+                other=0.0,
+            )
+        acc = tl.dot(av, bv, acc, input_precision="ieee")
+    c_ptrs = Out + batch * M * N + rm[:, None].to(tl.int64) * N + rn[None, :]
+    if EVEN_MN:
+        tl.store(c_ptrs, acc)
+    else:
+        tl.store(c_ptrs, acc, (rm[:, None] < M) & (rn[None, :] < N))
+
+
 @libentry()
 @triton.jit
 def _complex64_bmm_fused_kernel(
@@ -941,6 +998,11 @@ def _dispatch_bmm_complex(A, B, out):
     return out
 
 
+@lru_cache(maxsize=16)
+def _is_gfx938_bmm(device):
+    return get_hygon_arch(device) == "gfx938"
+
+
 def _dispatch_bmm(A, B, out):
     batch, M, K = A.shape
     N = B.shape[2]
@@ -966,6 +1028,33 @@ def _dispatch_bmm(A, B, out):
             and (_TUNER is None or _TUNER._run_mode == LibTunerRunMode.NORMAL)
         ):
             fp32 = A.dtype == torch.float32
+            if (
+                not fp32
+                and M >= 128
+                and N >= 128
+                and K >= 32
+                and batch * triton.cdiv(M, 128) * triton.cdiv(N, 128) >= 64
+                and _is_gfx938_bmm(device)
+            ):
+                tk = 32 if K <= 256 else 64
+                _medium_contiguous_bmm[(triton.cdiv(M, 128) * triton.cdiv(N, 128), batch)](
+                    A,
+                    B,
+                    out,
+                    M,
+                    N,
+                    K,
+                    tk,
+                    (M % 128 == 0) and (N % 128 == 0),
+                    K % tk == 0,
+                    num_warps=4,
+                    num_stages=2,
+                    matrix_instr_nonkdim=16,
+                    kpack=1,
+                    allow_flush_denorm=True,
+                    enable_fp_fusion=True,
+                )
+                return out
             tn = 32 if fp32 else 64
             _small_contiguous_bmm[(triton.cdiv(M, 32) * triton.cdiv(N, tn), batch)](
                 A,
