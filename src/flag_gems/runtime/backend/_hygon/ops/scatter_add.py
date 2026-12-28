@@ -3,27 +3,19 @@ import triton
 import triton.language as tl
 
 # ---------------------------------------------------------------------------
-# scatter_add(inp, dim, index, src) -> out
+# scatter_add / scatter_add_ for Hygon DCU (gfx928/gfx936/gfx938)
 #
-# Reference semantics: out = inp.clone(); out.scatter_add_(dim, index, src)
-#   i.e. out is a copy of inp, then for every position p of src:
-#        out[..., index[p], ...] += src[p]   (along axis `dim`)
+# Reference semantics:
+#   scatter_add(inp, dim, index, src)  -> out = inp.clone(); out.scatter_add_(dim, index, src)
+#   scatter_add_(inp, dim, index, src) -> in-place atomic add into inp, returns inp
 #
-# Strategy:
-#   kernel 1: elementwise copy inp -> out (general strides, so any layout works)
-#   kernel 2: per src/index element, atomic_add(src_value) into the output
-#             position selected by index along `dim`.
-#
-# Two scatter paths:
-#   * fast path (_scatter2d_kernel): used when `dim` is the LAST axis and both
-#     index/src have unit stride along it.  A 2D grid (j-chunk x row) makes the
-#     per-element body just two coalesced loads + one atomic: no divmod chain.
-#     When J is an exact multiple of BLOCK the bounds mask is dropped and the
-#     atomics use relaxed semantics (no end-of-kernel waitcnt/wbinvl).
-#   * general path (_scatter_kernel): any other layout.  Iterates in natural
-#     row-major flat order of `index` (coalesced), decomposes the flat index
-#     into per-dim coordinates via a constexpr divmod chain and accumulates
-#     real tensor strides.
+# Three scatter paths:
+#   1. _scatter2d_kernel: `dim == ndim - 1` with unit inner stride on index & src.
+#   2. _scatter2d_dim0_kernel: 2D `dim == 0` with unit inner stride on out & src
+#      (covers GNN message aggregation `[E, D] -> [N, D]` including stride-(1, 0)
+#      broadcasted `view(-1, 1).expand(E, D)` indices with 1 index load per row,
+#      zero 64-bit divmod, coalesced feature-dim loads, and relaxed atomics).
+#   3. _scatter_kernel: general N-D arbitrary-stride fallback.
 # ---------------------------------------------------------------------------
 
 _COPY_BLOCK = 1024
@@ -103,7 +95,49 @@ def _scatter2d_kernel(
         idx = tl.load(idx_ptr + bix + jj * IX_STR, mask=mask)
         val = tl.load(src_ptr + bsr + jj * SR_STR, mask=mask)
         ooff = bou + idx.to(tl.int64) * OU_STR
-        tl.atomic_add(out_ptr + ooff, val, mask=mask)
+        tl.atomic_add(out_ptr + ooff, val, mask=mask, sem="relaxed")
+
+
+@triton.jit
+def _scatter2d_dim0_kernel(
+    out_ptr,
+    idx_ptr,
+    src_ptr,
+    R,
+    C,
+    ix_str0,
+    ix_str1,
+    sr_str0,
+    ou_str0,
+    BLOCK_R: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    IX_BCAST: tl.constexpr,
+    MASK_C: tl.constexpr,
+):
+    pid_c = tl.program_id(0).to(tl.int64)
+    pid_r = tl.program_id(1).to(tl.int64)
+    rr = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+    cc = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+    r_mask = rr < R
+    if MASK_C:
+        c_mask = cc < C
+        mask = r_mask[:, None] & c_mask[None, :]
+    else:
+        mask = r_mask[:, None]
+
+    if IX_BCAST:
+        idx = tl.load(idx_ptr + rr * ix_str0, mask=r_mask, other=0).to(tl.int64)
+        ooff = idx[:, None] * ou_str0 + cc[None, :]
+    else:
+        idx = tl.load(
+            idx_ptr + rr[:, None] * ix_str0 + cc[None, :] * ix_str1,
+            mask=mask,
+            other=0,
+        ).to(tl.int64)
+        ooff = idx * ou_str0 + cc[None, :]
+
+    val = tl.load(src_ptr + rr[:, None] * sr_str0 + cc[None, :], mask=mask, other=0)
+    tl.atomic_add(out_ptr + ooff, val, mask=mask, sem="relaxed")
 
 
 @triton.jit
@@ -137,7 +171,7 @@ def _scatter_kernel(
     idx = tl.load(idx_ptr + idx_off, mask=mask)
     val = tl.load(src_ptr + soff, mask=mask)
     ooff += idx.to(tl.int64) * OUTSTR[DIM]
-    tl.atomic_add(out_ptr + ooff, val, mask=mask)
+    tl.atomic_add(out_ptr + ooff, val, mask=mask, sem="relaxed")
 
 
 def _tails(shape):
@@ -164,45 +198,33 @@ def _fast_config(j):
     return b, w
 
 
-def run(inp, dim, index, src):
+def _dim0_config(C):
+    """Pick coalesced (BLOCK_R, BLOCK_C, num_warps) for 2D dim=0 scatter."""
+    bc = 1
+    while bc < C and bc < 256:
+        bc *= 2
+    if bc < 32:
+        bc = 32
+    br = max(1, min(32, 1024 // bc))
+    warps = 4 if (br * bc) <= 512 else 8
+    return br, bc, warps
+
+
+def _normalize_dim(inp, dim):
     ndim = inp.dim()
-
-    if isinstance(dim, torch.Tensor):
-        d = int(dim.item())
-    else:
-        d = int(dim)
-    if d < 0:
+    d = int(dim.item()) if isinstance(dim, torch.Tensor) else int(dim)
+    if ndim > 0 and d < 0:
         d += ndim
+    return ndim, d
 
-    # 0-dim inputs: view as 1-element 1-D tensors (zero-copy view).
-    if ndim == 0:
-        inp = inp.view(1)
-        index = index.view(1)
-        src = src.view(1)
-        ndim = 1
-        d = 0
 
-    out = torch.empty_like(inp)
-
-    numel_inp = inp.numel()
+def _launch_scatter(out, ndim, d, index, src):
     numel_idx = index.numel()
+    if numel_idx == 0:
+        return
     last = ndim - 1
 
-    if numel_inp > 0:
-        _copy_kernel[(triton.cdiv(numel_inp, _COPY_BLOCK),)](
-            inp,
-            out,
-            numel_inp,
-            NDIM=ndim,
-            TAILS=_tails(tuple(inp.shape)),
-            ISTR=tuple(inp.stride()),
-            OSTR=tuple(out.stride()),
-            CONTIG=inp.is_contiguous() and out.is_contiguous(),
-            BLOCK=_COPY_BLOCK,
-            num_warps=_COPY_WARPS,
-        )
-
-    if numel_idx > 0 and d == last and index.stride(d) == 1 and src.stride(d) == 1:
+    if d == last and index.stride(d) == 1 and src.stride(d) == 1:
         J = index.size(d)
         rest = [k for k in range(ndim) if k != d]
         b, w = _fast_config(J)
@@ -223,7 +245,32 @@ def run(inp, dim, index, src):
             NO_MASK=(J % b == 0),
             num_warps=w,
         )
-    elif numel_idx > 0:
+    elif (
+        ndim == 2
+        and d == 0
+        and index.stride(1) == 0
+        and out.stride(1) == 1
+        and src.stride(1) == 1
+    ):
+        R, C = index.size(0), index.size(1)
+        br, bc, warps = _dim0_config(C)
+        _scatter2d_dim0_kernel[(triton.cdiv(C, bc), triton.cdiv(R, br))](
+            out,
+            index,
+            src,
+            R,
+            C,
+            index.stride(0),
+            index.stride(1),
+            src.stride(0),
+            out.stride(0),
+            BLOCK_R=br,
+            BLOCK_C=bc,
+            IX_BCAST=True,
+            MASK_C=(C % bc != 0),
+            num_warps=warps,
+        )
+    else:
         _scatter_kernel[(triton.cdiv(numel_idx, _SCATTER_BLOCK),)](
             out,
             index,
@@ -239,7 +286,53 @@ def run(inp, dim, index, src):
             num_warps=_SCATTER_WARPS,
         )
 
-    return out
+
+def run(inp, dim, index, src):
+    ndim, d = _normalize_dim(inp, dim)
+    is_0d = ndim == 0
+    if is_0d:
+        inp_v = inp.view(1)
+        index = index.view(1)
+        src = src.view(1)
+        ndim, d = 1, 0
+    else:
+        inp_v = inp
+
+    out = torch.empty_like(inp_v)
+    numel_inp = inp_v.numel()
+    if numel_inp > 0:
+        _copy_kernel[(triton.cdiv(numel_inp, _COPY_BLOCK),)](
+            inp_v,
+            out,
+            numel_inp,
+            NDIM=ndim,
+            TAILS=_tails(tuple(inp_v.shape)),
+            ISTR=tuple(inp_v.stride()),
+            OSTR=tuple(out.stride()),
+            CONTIG=inp_v.is_contiguous() and out.is_contiguous(),
+            BLOCK=_COPY_BLOCK,
+            num_warps=_COPY_WARPS,
+        )
+
+    _launch_scatter(out, ndim, d, index, src)
+    return out.view(()) if is_0d else out
+
+
+def scatter_add_(inp, dim, index, src):
+    ndim, d = _normalize_dim(inp, dim)
+    if ndim == 0:
+        out_v = inp.view(1)
+        idx_v = index.view(1)
+        src_v = src.view(1)
+        if out_v.data_ptr() == src_v.data_ptr():
+            src_v = src_v.clone()
+        _launch_scatter(out_v, 1, 0, idx_v, src_v)
+        return inp
+
+    if inp.numel() > 0 and src.numel() > 0 and inp.data_ptr() == src.data_ptr():
+        src = src.clone()
+    _launch_scatter(inp, ndim, d, index, src)
+    return inp
 
 
 # Alias for FlagGems import convention

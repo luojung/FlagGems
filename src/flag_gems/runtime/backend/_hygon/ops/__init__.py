@@ -386,7 +386,7 @@ from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
 from .rsqrt import rsqrt
 from .scalar_tensor import scalar_tensor
 from .scatter import scatter, scatter_
-from .scatter_add import scatter_add
+from .scatter_add import scatter_add, scatter_add_
 from .scatter_reduce import scatter_reduce, scatter_reduce_, scatter_reduce_out
 from .searchsorted import (
     searchsorted,
@@ -808,6 +808,7 @@ __all__ = [
     "scatter",
     "scatter_",
     "scatter_add",
+    "scatter_add_",
     "scatter_reduce",
     "scatter_reduce_",
     "scatter_reduce_out",
