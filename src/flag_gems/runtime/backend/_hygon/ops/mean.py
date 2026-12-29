@@ -16,8 +16,8 @@ from ..arch import get_hygon_arch
 
 
 @lru_cache(maxsize=16)
-def _is_gfx938(device):
-    return get_hygon_arch(device) == "gfx938"
+def _is_gfx938(device_index):
+    return get_hygon_arch(device_index) == "gfx938"
 
 
 @libentry(cache_binding=True)
@@ -33,7 +33,7 @@ def _mean_last_dim_kernel(
     block_cols: tl.constexpr,
     cache: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64) * block_rows + tl.arange(0, block_rows)
+    row = tl.program_id(0) * block_rows + tl.arange(0, block_rows)
     col = tl.arange(0, block_cols)
     # Visit contiguous physical rows. For [1, heads, height, width] views
     # backed by [1, height, heads, width], write in logical output order.
@@ -78,6 +78,8 @@ def _choose_tile(width, rows, is_half):
         return 2, 2048, 4, ".cg"
     if width <= 256:
         bc = triton.next_power_of_2(max(width, 16))
+        if rows <= 256 and width < 256:
+            return 1, bc, 1, ""
         if rows <= 2048:
             return 2, bc, 1, ""
         if rows <= 16384:
@@ -123,7 +125,7 @@ def _fast_layout(inp, dim, dtype):
 
 def mean_dim(inp, dim=None, keepdim=False, *, dtype=None):
     layout = _fast_layout(inp, dim, dtype)
-    if layout is None or not _is_gfx938(inp.device):
+    if layout is None or not _is_gfx938(inp.device.index):
         return general_mean_dim(inp, dim, keepdim, dtype=dtype)
 
     rows, width, height, heads, out_dtype = layout

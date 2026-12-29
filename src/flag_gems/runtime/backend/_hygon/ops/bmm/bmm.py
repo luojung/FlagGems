@@ -824,13 +824,11 @@ def _medium_contiguous_bmm(
     N: tl.constexpr,
     K: tl.constexpr,
     TK: tl.constexpr,
-    EVEN_MN: tl.constexpr,
-    EVEN_K: tl.constexpr,
 ):
     pid = tl.program_id(0)
     batch = tl.program_id(1).to(tl.int64)
-    gm = tl.cdiv(M, 128)
-    gn = tl.cdiv(N, 128)
+    gm = M // 128
+    gn = N // 128
     first = pid // (4 * gn) * 4
     gs = tl.minimum(4, gm - first)
     m0 = (first + pid % (4 * gn) % gs) * 128
@@ -846,29 +844,11 @@ def _medium_contiguous_bmm(
     b_base = B + batch * K * N + rn[None, :]
     for off in tl.range(0, K, TK, num_stages=2, loop_unroll_factor=1):
         kk = off + rk
-        if EVEN_MN and EVEN_K:
-            av = tl.load(a_base + kk[None, :])
-            bv = tl.load(b_base + kk[:, None].to(tl.int64) * N)
-        elif EVEN_MN:
-            km = kk < K
-            av = tl.load(a_base + kk[None, :], km[None, :], other=0.0)
-            bv = tl.load(b_base + kk[:, None].to(tl.int64) * N, km[:, None], other=0.0)
-        else:
-            km = kk < K
-            av = tl.load(
-                a_base + kk[None, :], (rm[:, None] < M) & km[None, :], other=0.0
-            )
-            bv = tl.load(
-                b_base + kk[:, None].to(tl.int64) * N,
-                km[:, None] & (rn[None, :] < N),
-                other=0.0,
-            )
+        av = tl.load(a_base + kk[None, :])
+        bv = tl.load(b_base + kk[:, None].to(tl.int64) * N)
         acc = tl.dot(av, bv, acc, input_precision="ieee")
     c_ptrs = Out + batch * M * N + rm[:, None].to(tl.int64) * N + rn[None, :]
-    if EVEN_MN:
-        tl.store(c_ptrs, acc)
-    else:
-        tl.store(c_ptrs, acc, (rm[:, None] < M) & (rn[None, :] < N))
+    tl.store(c_ptrs, acc)
 
 
 @libentry()
@@ -999,8 +979,8 @@ def _dispatch_bmm_complex(A, B, out):
 
 
 @lru_cache(maxsize=16)
-def _is_gfx938_bmm(device):
-    return get_hygon_arch(device) == "gfx938"
+def _is_gfx938_bmm(device_index):
+    return get_hygon_arch(device_index) == "gfx938"
 
 
 def _dispatch_bmm(A, B, out):
@@ -1033,11 +1013,14 @@ def _dispatch_bmm(A, B, out):
                 and M >= 128
                 and N >= 128
                 and K >= 32
-                and batch * triton.cdiv(M, 128) * triton.cdiv(N, 128) >= 64
-                and _is_gfx938_bmm(device)
+                and (M & 127) == 0
+                and (N & 127) == 0
+                and (K & 31) == 0
+                and batch * (M >> 7) * (N >> 7) >= 64
+                and _is_gfx938_bmm(device.index)
             ):
-                tk = 32 if K <= 256 else 64
-                _medium_contiguous_bmm[(triton.cdiv(M, 128) * triton.cdiv(N, 128), batch)](
+                tk = 64 if (K > 256 and (K & 63) == 0) else 32
+                _medium_contiguous_bmm[((M >> 7) * (N >> 7), batch)](
                     A,
                     B,
                     out,
@@ -1045,8 +1028,6 @@ def _dispatch_bmm(A, B, out):
                     N,
                     K,
                     tk,
-                    (M % 128 == 0) and (N % 128 == 0),
-                    K % tk == 0,
                     num_warps=4,
                     num_stages=2,
                     matrix_instr_nonkdim=16,
