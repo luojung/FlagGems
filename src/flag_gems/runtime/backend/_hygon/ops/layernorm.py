@@ -875,6 +875,238 @@ def _launch_row_1d_fp32(input, normalized_shape, weight, bias, eps):
     return out, mean, rstd
 
 
+@libentry()
+@triton.jit(do_not_specialize=["eps"])
+def _persist_large_n_layer_norm_fp32(
+    X,
+    W,
+    B,
+    Y,
+    Mean,
+    Rstd,
+    eps,
+    M,
+    N: tl.constexpr,
+    N4: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    N_CTAS: tl.constexpr,
+    EVEN2_PEEL: tl.constexpr,
+    MOMENTS_VAR_SCALE: tl.constexpr,
+):
+    """Persistent W/B VGPR-reusing 1-barrier FP32 LayerNorm for 4096 < N <= 8192.
+
+    When N > 4096, W+B exceeds the 16 KiB/CU L1 cache; keeping W and B resident in
+    VGPRs across multiple rows per CTA eliminates repeated L2 reloads. With even
+    N_CTAS and N % 4 == 2 (EVEN2_PEEL=True), row parity (row & 1) == (pid & 1) is
+    loop-invariant, enabling 16B-aligned dwordx4 loads/stores on both even and odd rows.
+    """
+    pid = tl.program_id(0)
+    c = tl.arange(0, BLOCK_N)
+    inv_n: tl.constexpr = 1.0 / N
+
+    if EVEN2_PEEL:
+        m4 = c < N4
+        is_odd = pid & 1
+        w_off = is_odd * 2
+        extra_w = (1 - is_odd) * N4
+        if W is not None:
+            w = tl.load(W + w_off + c, mask=m4, other=1.0, eviction_policy="evict_last")
+            w0 = tl.load(W + extra_w)
+            w1 = tl.load(W + extra_w + 1)
+        if B is not None:
+            b = tl.load(B + w_off + c, mask=m4, other=0.0, eviction_policy="evict_last")
+            b0 = tl.load(B + extra_w)
+            b1 = tl.load(B + extra_w + 1)
+        for row in tl.range(pid, M, N_CTAS, num_stages=1):
+            base_a = (row >> 1) * (2 * N) + is_odd * (N + 2)
+            tl.multiple_of(base_a, 4)
+            extra_x = (row >> 1) * (2 * N) + is_odd * N + (1 - is_odd) * N4
+            x = tl.load(
+                X + base_a + c, mask=m4, other=0.0, cache_modifier=".cg"
+            )
+            e0 = tl.load(X + extra_x)
+            e1 = tl.load(X + extra_x + 1)
+            s1, s2 = tl.split(tl.sum(tl.join(x, x * x), axis=0))
+            s1 = s1 + e0 + e1
+            s2 = s2 + e0 * e0 + e1 * e1
+            mean = s1 * inv_n
+            var = tl.maximum(s2 * inv_n - mean * mean, 0.0)
+            refine = (
+                (var < mean * mean * MOMENTS_VAR_SCALE)
+                | (var != var)
+                | (tl.abs(mean) == float("inf"))
+            )
+            if refine:
+                xref = e0
+                dx = tl.where(m4, x - xref, 0.0)
+                de1 = e1 - xref
+                dm = (tl.sum(dx, 0) + de1) * inv_n
+                d = tl.where(m4, dx - dm, 0.0)
+                d_e0 = -dm
+                d_e1 = de1 - dm
+                mean = xref + dm
+                var = (tl.sum(d * d, 0) + d_e0 * d_e0 + d_e1 * d_e1) * inv_n
+                rstd = tl.math.rsqrt(var + eps)
+                tl.store(Mean + row, mean)
+                tl.store(Rstd + row, rstd)
+                out = d * rstd
+                o0 = d_e0 * rstd
+                o1 = d_e1 * rstd
+                if W is not None and B is not None:
+                    out = tl.fma(out, w, b)
+                    o0 = tl.fma(o0, w0, b0)
+                    o1 = tl.fma(o1, w1, b1)
+                else:
+                    if W is not None:
+                        out = out * w
+                        o0 = o0 * w0
+                        o1 = o1 * w1
+                    if B is not None:
+                        out = out + b
+                        o0 = o0 + b0
+                        o1 = o1 + b1
+                tl.store(Y + base_a + c, out, mask=m4, cache_modifier=".cs")
+                tl.store(Y + extra_x, o0)
+                tl.store(Y + extra_x + 1, o1)
+            else:
+                rstd = tl.math.rsqrt(var + eps)
+                tl.store(Mean + row, mean)
+                tl.store(Rstd + row, rstd)
+                neg_m_rs = -mean * rstd
+                out = tl.fma(x, rstd, neg_m_rs)
+                o0 = tl.fma(e0, rstd, neg_m_rs)
+                o1 = tl.fma(e1, rstd, neg_m_rs)
+                if W is not None and B is not None:
+                    out = tl.fma(out, w, b)
+                    o0 = tl.fma(o0, w0, b0)
+                    o1 = tl.fma(o1, w1, b1)
+                else:
+                    if W is not None:
+                        out = out * w
+                        o0 = o0 * w0
+                        o1 = o1 * w1
+                    if B is not None:
+                        out = out + b
+                        o0 = o0 + b0
+                        o1 = o1 + b1
+                tl.store(Y + base_a + c, out, mask=m4, cache_modifier=".cs")
+                tl.store(Y + extra_x, o0)
+                tl.store(Y + extra_x + 1, o1)
+    else:
+        m = c < N
+        if W is not None:
+            w = tl.load(W + c, mask=m, other=1.0, eviction_policy="evict_last")
+        if B is not None:
+            b = tl.load(B + c, mask=m, other=0.0, eviction_policy="evict_last")
+        for row in tl.range(pid, M, N_CTAS, num_stages=1):
+            base = row * N
+            if N % 4 == 0:
+                tl.multiple_of(base, 4)
+            x = tl.load(X + base + c, mask=m, other=0.0, cache_modifier=".cg")
+            s1, s2 = tl.split(tl.sum(tl.join(x, x * x), axis=0))
+            mean = s1 * inv_n
+            var = tl.maximum(s2 * inv_n - mean * mean, 0.0)
+            refine = (
+                (var < mean * mean * MOMENTS_VAR_SCALE)
+                | (var != var)
+                | (tl.abs(mean) == float("inf"))
+            )
+            if refine:
+                xref = tl.load(X + base)
+                dx = tl.where(m, x - xref, 0.0)
+                dm = tl.sum(dx, 0) * inv_n
+                d = tl.where(m, dx - dm, 0.0)
+                mean = xref + dm
+                var = tl.sum(d * d, 0) * inv_n
+                rstd = tl.math.rsqrt(var + eps)
+                tl.store(Mean + row, mean)
+                tl.store(Rstd + row, rstd)
+                out = d * rstd
+                if W is not None and B is not None:
+                    out = tl.fma(out, w, b)
+                else:
+                    if W is not None:
+                        out = out * w
+                    if B is not None:
+                        out = out + b
+                tl.store(Y + base + c, out, mask=m, cache_modifier=".cs")
+            else:
+                rstd = tl.math.rsqrt(var + eps)
+                tl.store(Mean + row, mean)
+                tl.store(Rstd + row, rstd)
+                out = tl.fma(x, rstd, -mean * rstd)
+                if W is not None and B is not None:
+                    out = tl.fma(out, w, b)
+                else:
+                    if W is not None:
+                        out = out * w
+                    if B is not None:
+                        out = out + b
+                tl.store(Y + base + c, out, mask=m, cache_modifier=".cs")
+
+
+def _can_use_persist_large_n_fp32(input, normalized_shape, weight, bias):
+    if (
+        not _HYGON
+        or input.dtype != torch.float32
+        or input.device.type not in ("cuda", "flagos", "privateuseone")
+        or len(normalized_shape) != 1
+        or input.ndim < 1
+        or input.shape[-1] != normalized_shape[0]
+        or not input.is_contiguous()
+        or not 4096 < normalized_shape[0] <= 8192
+        or not 0 < input.numel() < 2**31
+        or input.is_neg()
+        or input._is_zerotensor()
+        or (weight is None and bias is None)
+    ):
+        return False
+    n = normalized_shape[0]
+    m = input.numel() // n
+    if m < 128:
+        return False
+    for affine in (weight, bias):
+        if affine is not None and (
+            affine.shape != (n,)
+            or affine.stride(0) != 1
+            or affine.dtype != torch.float32
+            or affine.device != input.device
+            or affine.is_neg()
+            or affine._is_zerotensor()
+        ):
+            return False
+    return True
+
+
+def _launch_persist_large_n_fp32(input, normalized_shape, weight, bias, eps):
+    n = normalized_shape[0]
+    m = input.numel() // n
+    n_ctas = 128
+    even2_peel = (n % 4 == 2) and (input.storage_offset() % 4 == 0)
+    out, mean, rstd = ALLOCATE_1D(input)
+    with torch_device_fn.device(input.device):
+        _persist_large_n_layer_norm_fp32[(n_ctas,)](
+            input,
+            weight,
+            bias,
+            out,
+            mean,
+            rstd,
+            eps,
+            m,
+            N=n,
+            N4=(n // 4) * 4,
+            BLOCK_N=8192,
+            N_CTAS=n_ctas,
+            EVEN2_PEEL=even2_peel,
+            MOMENTS_VAR_SCALE=_FP32_MOMENTS_VAR_SCALE,
+            num_warps=4,
+            num_stages=1,
+            enable_fp_fusion=True,
+        )
+    return out, mean, rstd
+
+
 @triton.jit(do_not_specialize=["eps"])
 def _tiled_layer_norm_fp32(
     X,
@@ -1106,6 +1338,11 @@ def native_layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5)
         if _can_use_row_1d_fp32(input, normalized_shape, weight, bias):
             logger.debug("GEMS_HYGON LAYERNORM_ROW_1D_FP32")
             return _launch_row_1d_fp32(input, normalized_shape, weight, bias, eps)
+        if _can_use_persist_large_n_fp32(input, normalized_shape, weight, bias):
+            logger.debug("GEMS_HYGON LAYERNORM_PERSIST_LARGE_N_FP32")
+            return _launch_persist_large_n_fp32(
+                input, normalized_shape, weight, bias, eps
+            )
         config = _fp32_tile_config(input, normalized_shape, weight, bias)
         if config is None:
             return _generic_native(input, normalized_shape, weight, bias, eps)
