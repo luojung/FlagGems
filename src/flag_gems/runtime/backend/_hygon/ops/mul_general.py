@@ -329,6 +329,329 @@ def _mul_1d_strided_kernel(
 
 @libentry()
 @triton.jit
+def _mul_1d_strided3_gather_kernel(
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+    IS_BOOL: tl.constexpr,
+    CAST_FP32: tl.constexpr,
+    A_IS_BOOL: tl.constexpr,
+    B_IS_BOOL: tl.constexpr,
+    CACHE_ST: tl.constexpr,
+):
+    """Coalesced 3-chunk load + register tl.gather for stride-3 * stride-1 1D mul."""
+    pid = tl.program_id(0)
+    base = pid * BLOCK
+    r = tl.arange(0, BLOCK)
+    offs = base + r
+    out_ty: tl.constexpr = o_ptr.dtype.element_ty
+    if base + BLOCK <= n_elements:
+        tl.multiple_of(offs, 8)
+        a_base = base * 3
+        c0 = tl.load(a_ptr + a_base + r)
+        c1 = tl.load(a_ptr + a_base + BLOCK + r)
+        c2 = tl.load(a_ptr + a_base + 2 * BLOCK + r)
+        idx = r * 3
+        i0 = tl.minimum(idx, BLOCK - 1)
+        i1 = tl.maximum(0, tl.minimum(idx - BLOCK, BLOCK - 1))
+        i2 = tl.maximum(0, tl.minimum(idx - 2 * BLOCK, BLOCK - 1))
+        a = tl.where(
+            idx < BLOCK,
+            tl.gather(c0, i0, 0),
+            tl.where(idx < 2 * BLOCK, tl.gather(c1, i1, 0), tl.gather(c2, i2, 0)),
+        )
+        b = tl.load(b_ptr + offs)
+        out = _compute_mul(a, b, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL)
+        if CACHE_ST != "":
+            tl.store(o_ptr + offs, out, cache_modifier=CACHE_ST)
+        else:
+            tl.store(o_ptr + offs, out)
+    else:
+        mask = offs < n_elements
+        a = tl.load(a_ptr + offs * 3, mask=mask)
+        b = tl.load(b_ptr + offs, mask=mask)
+        out = _compute_mul(a, b, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL)
+        tl.store(o_ptr + offs, out, mask=mask)
+
+
+@libentry()
+@triton.jit
+def _mul_2d_small_m2_kernel(
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    N,
+    a_s0,
+    b_s1,
+    o_s0,
+    BLOCK: tl.constexpr,
+    IS_BOOL: tl.constexpr,
+    CAST_FP32: tl.constexpr,
+    A_IS_BOOL: tl.constexpr,
+    B_IS_BOOL: tl.constexpr,
+):
+    """Coalesced along N for 2D (2, N) where A & O are row-contiguous (stride 1 along N) and B has stride (1, b_s1)."""
+    base = tl.program_id(0) * BLOCK
+    rn = base + tl.arange(0, BLOCK)
+    out_ty: tl.constexpr = o_ptr.dtype.element_ty
+    if base + BLOCK <= N:
+        tl.multiple_of(rn, 4)
+        a0 = tl.load(a_ptr + rn)
+        a1 = tl.load(a_ptr + a_s0 + rn)
+        bp = b_ptr + rn * b_s1
+        b0 = tl.load(bp)
+        b1 = tl.load(bp + 1)
+        tl.store(
+            o_ptr + rn,
+            _compute_mul(a0, b0, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL),
+        )
+        tl.store(
+            o_ptr + o_s0 + rn,
+            _compute_mul(a1, b1, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL),
+        )
+    else:
+        m = rn < N
+        a0 = tl.load(a_ptr + rn, mask=m)
+        a1 = tl.load(a_ptr + a_s0 + rn, mask=m)
+        bp = b_ptr + rn * b_s1
+        b0 = tl.load(bp, mask=m)
+        b1 = tl.load(bp + 1, mask=m)
+        tl.store(
+            o_ptr + rn,
+            _compute_mul(a0, b0, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL),
+            mask=m,
+        )
+        tl.store(
+            o_ptr + o_s0 + rn,
+            _compute_mul(a1, b1, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL),
+            mask=m,
+        )
+
+
+@libentry()
+@triton.jit
+def _mul_2d_small_m4_kernel(
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    N,
+    a_s0,
+    b_s1,
+    o_s0,
+    BLOCK: tl.constexpr,
+    IS_BOOL: tl.constexpr,
+    CAST_FP32: tl.constexpr,
+    A_IS_BOOL: tl.constexpr,
+    B_IS_BOOL: tl.constexpr,
+):
+    """Coalesced along N for 2D (4, N) where A & O are row-contiguous (stride 1 along N) and B has stride (1, b_s1)."""
+    base = tl.program_id(0) * BLOCK
+    rn = base + tl.arange(0, BLOCK)
+    out_ty: tl.constexpr = o_ptr.dtype.element_ty
+    if base + BLOCK <= N:
+        tl.multiple_of(rn, 4)
+        a0 = tl.load(a_ptr + rn)
+        a1 = tl.load(a_ptr + a_s0 + rn)
+        a2 = tl.load(a_ptr + 2 * a_s0 + rn)
+        a3 = tl.load(a_ptr + 3 * a_s0 + rn)
+        bp = b_ptr + rn * b_s1
+        b0 = tl.load(bp)
+        b1 = tl.load(bp + 1)
+        b2 = tl.load(bp + 2)
+        b3 = tl.load(bp + 3)
+        tl.store(
+            o_ptr + rn,
+            _compute_mul(a0, b0, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL),
+        )
+        tl.store(
+            o_ptr + o_s0 + rn,
+            _compute_mul(a1, b1, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL),
+        )
+        tl.store(
+            o_ptr + 2 * o_s0 + rn,
+            _compute_mul(a2, b2, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL),
+        )
+        tl.store(
+            o_ptr + 3 * o_s0 + rn,
+            _compute_mul(a3, b3, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL),
+        )
+    else:
+        m = rn < N
+        a0 = tl.load(a_ptr + rn, mask=m)
+        a1 = tl.load(a_ptr + a_s0 + rn, mask=m)
+        a2 = tl.load(a_ptr + 2 * a_s0 + rn, mask=m)
+        a3 = tl.load(a_ptr + 3 * a_s0 + rn, mask=m)
+        bp = b_ptr + rn * b_s1
+        b0 = tl.load(bp, mask=m)
+        b1 = tl.load(bp + 1, mask=m)
+        b2 = tl.load(bp + 2, mask=m)
+        b3 = tl.load(bp + 3, mask=m)
+        tl.store(
+            o_ptr + rn,
+            _compute_mul(a0, b0, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL),
+            mask=m,
+        )
+        tl.store(
+            o_ptr + o_s0 + rn,
+            _compute_mul(a1, b1, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL),
+            mask=m,
+        )
+        tl.store(
+            o_ptr + 2 * o_s0 + rn,
+            _compute_mul(a2, b2, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL),
+            mask=m,
+        )
+        tl.store(
+            o_ptr + 3 * o_s0 + rn,
+            _compute_mul(a3, b3, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL),
+            mask=m,
+        )
+
+
+@libentry()
+@triton.jit
+def _mul_2d_row_1d_kernel(
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    N,
+    a_s0,
+    b_s0,
+    o_s0,
+    A_ROW_BCAST: tl.constexpr,
+    B_ROW_BCAST: tl.constexpr,
+    BN: tl.constexpr,
+    IS_BOOL: tl.constexpr,
+    CAST_FP32: tl.constexpr,
+    A_IS_BOOL: tl.constexpr,
+    B_IS_BOOL: tl.constexpr,
+    USE_INT64: tl.constexpr,
+    CACHE_ST: tl.constexpr = "",
+):
+    """Pure-1D row kernel (BM=1) with scalar row base so Triton preserves 128-bit vectorization along N."""
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    base_n = pid_n * BN
+    rn = base_n + tl.arange(0, BN)
+    if USE_INT64:
+        m_i = pid_m.to(tl.int64)
+        rn_i = rn.to(tl.int64)
+    else:
+        m_i = pid_m
+        rn_i = rn
+    a_base = a_ptr if A_ROW_BCAST else (a_ptr + m_i * a_s0)
+    b_base = b_ptr if B_ROW_BCAST else (b_ptr + m_i * b_s0)
+    o_base = o_ptr + m_i * o_s0
+    out_ty: tl.constexpr = o_ptr.dtype.element_ty
+    if base_n + BN <= N:
+        tl.multiple_of(rn, 8)
+        a = tl.load(a_base + rn_i)
+        b = tl.load(b_base + rn_i)
+        out = _compute_mul(a, b, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL)
+        if CACHE_ST != "":
+            tl.store(o_base + rn_i, out, cache_modifier=CACHE_ST)
+        else:
+            tl.store(o_base + rn_i, out)
+    else:
+        mn = rn < N
+        a = tl.load(a_base + rn_i, mask=mn)
+        b = tl.load(b_base + rn_i, mask=mn)
+        out = _compute_mul(a, b, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL)
+        if CACHE_ST != "":
+            tl.store(o_base + rn_i, out, mask=mn, cache_modifier=CACHE_ST)
+        else:
+            tl.store(o_base + rn_i, out, mask=mn)
+
+
+@libentry()
+@triton.jit
+def _mul_2d_colbcast_kernel(
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    M,
+    N,
+    a_s0,
+    b_s0,
+    o_s0,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    IS_BOOL: tl.constexpr,
+    CAST_FP32: tl.constexpr,
+    A_IS_BOOL: tl.constexpr,
+    B_IS_BOOL: tl.constexpr,
+    USE_INT64: tl.constexpr,
+    CACHE_ST: tl.constexpr = "",
+):
+    """Branch-free 2D col-broadcast kernel (A[M,1] * B[M,N] -> O[M,N]) with pid_m on axis 0."""
+    pm = tl.program_id(0)
+    pn = tl.program_id(1)
+    rm = pm * BM + tl.arange(0, BM)
+    rn = pn * BN + tl.arange(0, BN)
+    mm = rm < M
+    mn = rn < N
+    mask = mm[:, None] & mn[None, :]
+    if USE_INT64:
+        rm_i = rm.to(tl.int64)
+        rn_i = rn.to(tl.int64)
+    else:
+        rm_i = rm
+        rn_i = rn
+    a = tl.load(a_ptr + rm_i * a_s0, mask=mm, other=0)[:, None]
+    b = tl.load(b_ptr + rm_i[:, None] * b_s0 + rn_i[None, :], mask=mask, other=0)
+    out_ty: tl.constexpr = o_ptr.dtype.element_ty
+    out = _compute_mul(a, b, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL)
+    op = o_ptr + rm_i[:, None] * o_s0 + rn_i[None, :]
+    if CACHE_ST != "":
+        tl.store(op, out, mask=mask, cache_modifier=CACHE_ST)
+    else:
+        tl.store(op, out, mask=mask)
+
+
+@libentry()
+@triton.jit
+def _mul_3d_tiny_row_kernel(
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    D2,
+    a_s0,
+    a_s1,
+    a_s2,
+    b_s0,
+    b_s1,
+    b_s2,
+    o_s0,
+    o_s1,
+    o_s2,
+    A_INNER_UNIT: tl.constexpr,
+    B_INNER_UNIT: tl.constexpr,
+    O_INNER_UNIT: tl.constexpr,
+    BN: tl.constexpr,
+    IS_BOOL: tl.constexpr,
+    CAST_FP32: tl.constexpr,
+    A_IS_BOOL: tl.constexpr,
+    B_IS_BOOL: tl.constexpr,
+):
+    """Zero-division single-wave64 3D kernel (grid=(D1, D0), num_warps=1) for tiny tensors."""
+    d1 = tl.program_id(0)
+    d0 = tl.program_id(1)
+    rn = tl.arange(0, BN)
+    mask = rn < D2
+    a_base = a_ptr + d0 * a_s0 + d1 * a_s1
+    b_base = b_ptr + d0 * b_s0 + d1 * b_s1
+    o_base = o_ptr + d0 * o_s0 + d1 * o_s1
+    a = tl.load(a_base + (rn if A_INNER_UNIT else rn * a_s2), mask=mask)
+    b = tl.load(b_base + (rn if B_INNER_UNIT else rn * b_s2), mask=mask)
+    out_ty: tl.constexpr = o_ptr.dtype.element_ty
+    out = _compute_mul(a, b, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL)
+    tl.store(o_base + (rn if O_INNER_UNIT else rn * o_s2), out, mask=mask)
+
+
+@libentry()
+@triton.jit
 def _mul_2d_tiled_kernel(
     a_ptr,
     b_ptr,
@@ -355,6 +678,7 @@ def _mul_2d_tiled_kernel(
     A_IS_BOOL: tl.constexpr,
     B_IS_BOOL: tl.constexpr,
     USE_INT64: tl.constexpr,
+    CACHE_ST: tl.constexpr = "",
 ):
     pid_n = tl.program_id(0)
     pid_m = tl.program_id(1)
@@ -417,9 +741,15 @@ def _mul_2d_tiled_kernel(
     o_rn = rn_i if O_INNER_UNIT else rn_i * o_s1
     op = o_ptr + rm_i[:, None] * o_s0 + o_rn[None, :]
     if full_m and full_n:
-        tl.store(op, out)
+        if CACHE_ST != "":
+            tl.store(op, out, cache_modifier=CACHE_ST)
+        else:
+            tl.store(op, out)
     else:
-        tl.store(op, out, mask=mm[:, None] & mn[None, :])
+        if CACHE_ST != "":
+            tl.store(op, out, mask=mm[:, None] & mn[None, :], cache_modifier=CACHE_ST)
+        else:
+            tl.store(op, out, mask=mm[:, None] & mn[None, :])
 
 
 def _umulhi_magic_u32(d: int):
@@ -507,6 +837,7 @@ def _mul_3d_batched_outer_kernel(
     A_IS_BOOL: tl.constexpr,
     B_IS_BOOL: tl.constexpr,
     USE_INT64: tl.constexpr,
+    CACHE_ST: tl.constexpr = "",
 ):
     pid_n = tl.program_id(0)
     pid_m = tl.program_id(1)
@@ -538,9 +869,127 @@ def _mul_3d_batched_outer_kernel(
     o_rn = rn_i if O_N_UNIT else rn_i * o_sn
     op = o_ptr + b_i * o_sb + rm_i[:, None] * o_sm + o_rn[None, :]
     if full_m and full_n:
-        tl.store(op, out)
+        if CACHE_ST != "":
+            tl.store(op, out, cache_modifier=CACHE_ST)
+        else:
+            tl.store(op, out)
     else:
-        tl.store(op, out, mask=mm[:, None] & mn[None, :])
+        if CACHE_ST != "":
+            tl.store(op, out, mask=mm[:, None] & mn[None, :], cache_modifier=CACHE_ST)
+        else:
+            tl.store(op, out, mask=mm[:, None] & mn[None, :])
+
+
+@libentry()
+@triton.jit
+def _mul_3d_grid_kernel(
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    D1,
+    D2,
+    a_s0,
+    a_s1,
+    a_s2,
+    b_s0,
+    b_s1,
+    b_s2,
+    o_s0,
+    o_s1,
+    o_s2,
+    A_ROW_BCAST: tl.constexpr,
+    A_COL_BCAST: tl.constexpr,
+    A_INNER_UNIT: tl.constexpr,
+    B_ROW_BCAST: tl.constexpr,
+    B_COL_BCAST: tl.constexpr,
+    B_INNER_UNIT: tl.constexpr,
+    O_INNER_UNIT: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    IS_BOOL: tl.constexpr,
+    CAST_FP32: tl.constexpr,
+    A_IS_BOOL: tl.constexpr,
+    B_IS_BOOL: tl.constexpr,
+    USE_INT64: tl.constexpr,
+    CACHE_ST: tl.constexpr = "",
+):
+    """Zero-division 3D grid (cdiv(D2,BN), cdiv(D1,BM), D0) with row/col broadcast reuse."""
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    pid_0 = tl.program_id(2)
+    rm = pid_m * BM + tl.arange(0, BM)
+    rn = pid_n * BN + tl.arange(0, BN)
+    mm = rm < D1
+    mn = rn < D2
+    full_m = pid_m * BM + BM <= D1
+    full_n = pid_n * BN + BN <= D2
+    if USE_INT64:
+        d0_i = pid_0.to(tl.int64)
+        rm_i = rm.to(tl.int64)
+        rn_i = rn.to(tl.int64)
+    else:
+        d0_i = pid_0
+        rm_i = rm
+        rn_i = rn
+
+    a_base = a_ptr + d0_i * a_s0
+    b_base = b_ptr + d0_i * b_s0
+    o_base = o_ptr + d0_i * o_s0
+
+    if A_COL_BCAST:
+        a_1d = (
+            tl.load(a_base + rm_i * a_s1)
+            if full_m
+            else tl.load(a_base + rm_i * a_s1, mask=mm)
+        )
+        a = a_1d[:, None]
+    elif A_ROW_BCAST:
+        a_rn = rn_i if A_INNER_UNIT else rn_i * a_s2
+        a_1d = tl.load(a_base + a_rn) if full_n else tl.load(a_base + a_rn, mask=mn)
+        a = a_1d[None, :]
+    else:
+        a_rn = rn_i if A_INNER_UNIT else rn_i * a_s2
+        ap = a_base + rm_i[:, None] * a_s1 + a_rn[None, :]
+        a = (
+            tl.load(ap)
+            if (full_m and full_n)
+            else tl.load(ap, mask=mm[:, None] & mn[None, :])
+        )
+
+    if B_COL_BCAST:
+        b_1d = (
+            tl.load(b_base + rm_i * b_s1)
+            if full_m
+            else tl.load(b_base + rm_i * b_s1, mask=mm)
+        )
+        b = b_1d[:, None]
+    elif B_ROW_BCAST:
+        b_rn = rn_i if B_INNER_UNIT else rn_i * b_s2
+        b_1d = tl.load(b_base + b_rn) if full_n else tl.load(b_base + b_rn, mask=mn)
+        b = b_1d[None, :]
+    else:
+        b_rn = rn_i if B_INNER_UNIT else rn_i * b_s2
+        bp = b_base + rm_i[:, None] * b_s1 + b_rn[None, :]
+        b = (
+            tl.load(bp)
+            if (full_m and full_n)
+            else tl.load(bp, mask=mm[:, None] & mn[None, :])
+        )
+
+    out_ty: tl.constexpr = o_ptr.dtype.element_ty
+    out = _compute_mul(a, b, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL)
+    o_rn = rn_i if O_INNER_UNIT else rn_i * o_s2
+    op = o_base + rm_i[:, None] * o_s1 + o_rn[None, :]
+    if full_m and full_n:
+        if CACHE_ST != "":
+            tl.store(op, out, cache_modifier=CACHE_ST)
+        else:
+            tl.store(op, out)
+    else:
+        if CACHE_ST != "":
+            tl.store(op, out, mask=mm[:, None] & mn[None, :], cache_modifier=CACHE_ST)
+        else:
+            tl.store(op, out, mask=mm[:, None] & mn[None, :])
 
 
 @libentry()
@@ -1207,6 +1656,55 @@ def _mul_complex_2d_magic_kernel(
 
 @libentry()
 @triton.jit
+def _mul_3d_bcast1_flat_kernel(
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    n_slice,
+    d2,
+    d2_mul,
+    d2_sh,
+    a_s0,
+    b_s0,
+    o_s0,
+    BLOCK: tl.constexpr,
+    IS_BOOL: tl.constexpr,
+    CAST_FP32: tl.constexpr,
+    A_IS_BOOL: tl.constexpr,
+    B_IS_BOOL: tl.constexpr,
+    CACHE_ST: tl.constexpr,
+):
+    """Flat coalesced 1D-per-batch kernel for contiguous-slice (D0, D1, D2) * (D0, 1, D2) with non-pow2 D2."""
+    pid = tl.program_id(0)
+    j = tl.program_id(1)
+    base = pid * BLOCK
+    offs = base + tl.arange(0, BLOCK)
+    u = offs.to(tl.uint32)
+    t1 = tl.umulhi(u, d2_mul.to(tl.uint32))
+    q = (((u - t1) >> 1) + t1) >> (d2_sh - 1)
+    col = offs - q.to(tl.int32) * d2
+    a_base = a_ptr + j * a_s0
+    b_base = b_ptr + j * b_s0
+    o_base = o_ptr + j * o_s0
+    out_ty: tl.constexpr = o_ptr.dtype.element_ty
+    if base + BLOCK <= n_slice:
+        a = tl.load(a_base + offs)
+        b = tl.load(b_base + col)
+        out = _compute_mul(a, b, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL)
+        if CACHE_ST != "":
+            tl.store(o_base + offs, out, cache_modifier=CACHE_ST)
+        else:
+            tl.store(o_base + offs, out)
+    else:
+        m = offs < n_slice
+        a = tl.load(a_base + offs, mask=m)
+        b = tl.load(b_base + col, mask=m)
+        out = _compute_mul(a, b, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL)
+        tl.store(o_base + offs, out, mask=m)
+
+
+@libentry()
+@triton.jit
 def _mul_3d_bcast1_tile_kernel(
     a_ptr,
     b_ptr,
@@ -1345,17 +1843,28 @@ def _choose_1d_config(n_elements, dtype, is_scalar=False):
             if n_elements % 2048 == 0:
                 return 2048, 4, 1, ".cg", ".cs"
             return 1024, 4, 1, "", ""
+        if n_elements <= 524288:
+            return 512, 4, 1, "", ""
         return 1024, 4, 1, ".cg", ".cs"
     # float32 / float16 / int32 etc.
-    if n_elements >= 1000000 or (is_scalar and dtype == torch.float32 and n_elements >= 262144):
+    if n_elements >= 1000000 or (
+        is_scalar and dtype == torch.float32 and n_elements > 524288
+    ):
         return 1024, 4, 1, ".cg", ".cs"
+    if is_scalar and dtype == torch.float32 and n_elements <= 524288:
+        return 512, 4, 1, "", ""
     if not is_scalar and n_elements <= 300000 and n_elements % 1024 != 0:
         return 512, 4, 1, "", ""
     return 1024, 4, 1, "", ""
 
 
-def _choose_2d_tile(m, n):
-    """Pick (BM, BN, warps) keeping BM*BN <= 1024 while matching inner dim N."""
+def _choose_2d_tile(m, n, dtype=None):
+    """Pick (BM, BN, warps) keeping BM*BN <= 1024-2048 while matching inner dim N."""
+    is_half = dtype in (torch.bfloat16, torch.float16)
+    if is_half and n >= 2048:
+        return 1, 1024, 4
+    if is_half and 256 < n <= 512:
+        return (min(4, max(1, triton.next_power_of_2(m))), 512, 4)
     if n <= 32:
         bn = 32
     elif n <= 64:
@@ -1364,6 +1873,8 @@ def _choose_2d_tile(m, n):
         bn = 128
     elif n <= 512:
         bn = 256 if m <= 2048 else 128
+    elif n >= 2048:
+        bn = 512
     else:
         bn = 256
     bm = min(32, max(1, 1024 // bn))
@@ -1398,14 +1909,22 @@ def _cast_fp32_flag(out_dtype, a_dtype, b_dtype):
 
 def _launch_3d_batched_outer(a, b, output, shape, a_s, b_s, o_s, *, use_int64):
     batch, rows, cols = shape
-    if rows >= 64 and cols >= 64:
+    n_elements = batch * rows * cols
+    warps = 4
+    cache_st = ".cs" if (n_elements >= 524288 and o_s[2] == 1) else ""
+    if cols < 32:
+        bm, bn = 64, 32
+    elif rows >= 64 and cols >= 64:
         bm, bn = 32, 128
     elif cols >= 64:
         bm, bn = 16, 128
     else:
         bm, bn = 32, 64
     if rows * cols <= 16384 and batch <= 8:
-        bm, bn = 64, 64
+        if n_elements <= 8192 and rows >= 16 and cols >= 32:
+            bm, bn, warps = 8, 64, 1
+        else:
+            bm, bn = 64, 64
     grid = (triton.cdiv(cols, bn), triton.cdiv(rows, bm), batch)
     _mul_3d_batched_outer_kernel[grid](
         a,
@@ -1430,7 +1949,8 @@ def _launch_3d_batched_outer(a, b, output, shape, a_s, b_s, o_s, *, use_int64):
         A_IS_BOOL=a.dtype is torch.bool,
         B_IS_BOOL=b.dtype is torch.bool,
         USE_INT64=use_int64,
-        num_warps=4,
+        CACHE_ST=cache_st,
+        num_warps=warps,
         num_stages=1,
     )
     return output
@@ -1672,6 +2192,33 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
                 )
                 return output
 
+            # A3a: Coalesced stride-3 * stride-1 gather (3x contiguous loads + tl.gather)
+            if (
+                not use_i64
+                and so0 == 1
+                and n_elements >= 65536
+                and ((sa0 == 3 and sb0 == 1) or (sb0 == 3 and sa0 == 1))
+            ):
+                if sb0 == 3 and sa0 == 1:
+                    a, b = b, a
+                    a_is_bool, b_is_bool = b_is_bool, a_is_bool
+                blk = 1024
+                _mul_1d_strided3_gather_kernel[(triton.cdiv(n_elements, blk),)](
+                    a,
+                    b,
+                    output,
+                    n_elements,
+                    BLOCK=blk,
+                    IS_BOOL=is_bool,
+                    CAST_FP32=cast_fp32,
+                    A_IS_BOOL=a_is_bool,
+                    B_IS_BOOL=b_is_bool,
+                    CACHE_ST=".cs" if n_elements >= 524288 else "",
+                    num_warps=4,
+                    num_stages=1,
+                )
+                return output
+
             # A3: General 1D strided (e.g., stride=3 * stride=1, zero div/mod)
             blk, warps, _, _, _ = _choose_1d_config(
                 n_elements, out_dtype, is_scalar=False
@@ -1709,11 +2256,42 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
                 c_a[0] == 1 and c_b[1] == 1 and not a_col_b and not b_row_b
             ) or (c_b[0] == 1 and c_a[1] == 1 and not b_col_b and not a_row_b)
             is_bcast = a_col_b or a_row_b or b_col_b or b_row_b
+            # B0: Small outer dim M in (2, 4) with transposed/strided partner along N (coalesced 1D along N)
+            if not use_i64 and m in (2, 4) and c_o[1] == 1 and is_trans_pair:
+                if c_a[0] == 1 and c_b[1] == 1:
+                    a, b = b, a
+                    c_a, c_b = c_b, c_a
+                    a_is_bool, b_is_bool = b_is_bool, a_is_bool
+                if c_a[1] == 1 and c_b[0] == 1:
+                    blk = 128
+                    warps = 1 if n <= 2048 else 2
+                    k_small = (
+                        _mul_2d_small_m2_kernel if m == 2 else _mul_2d_small_m4_kernel
+                    )
+                    k_small[(triton.cdiv(n, blk),)](
+                        a,
+                        b,
+                        output,
+                        n,
+                        c_a[0],
+                        c_b[1],
+                        c_o[0],
+                        BLOCK=blk,
+                        IS_BOOL=is_bool,
+                        CAST_FP32=cast_fp32,
+                        A_IS_BOOL=a_is_bool,
+                        B_IS_BOOL=b_is_bool,
+                        num_warps=warps,
+                        num_stages=1,
+                    )
+                    return output
             if not use_i64 and (
-                n < 32 or (not is_bcast and not is_trans_pair and (n % 32 != 0))
+                n < 32
+                or (not is_bcast and not is_trans_pair and n < 128 and (n % 32 != 0))
             ):
                 n_mul, n_sh = _magic_u32(n)
-                blk = 512
+                blk = 128 if n_elements <= 1024 else 512
+                warps = 1 if n_elements <= 1024 else 4
                 _mul_2d_magic_kernel[(triton.cdiv(n_elements, blk),)](
                     a,
                     b,
@@ -1736,14 +2314,78 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
                     CAST_FP32=cast_fp32,
                     A_IS_BOOL=a_is_bool,
                     B_IS_BOOL=b_is_bool,
-                    num_warps=4,
+                    num_warps=warps,
                     num_stages=1,
                 )
                 return output
             if is_trans_pair:
                 bm, bn, warps = 32, 64, 4
             else:
-                bm, bn, warps = _choose_2d_tile(m, n)
+                bm, bn, warps = _choose_2d_tile(m, n, out_dtype)
+            cache_st = ".cs" if (n_elements >= 524288 and c_o[1] == 1) else ""
+            # B1: Pure-1D per-row kernel when BM==1 and all active inner dims are unit-stride
+            if (
+                bm == 1
+                and not a_col_b
+                and not b_col_b
+                and c_a[1] == 1
+                and c_b[1] == 1
+                and c_o[1] == 1
+            ):
+                _mul_2d_row_1d_kernel[(triton.cdiv(n, bn), m)](
+                    a,
+                    b,
+                    output,
+                    n,
+                    c_a[0],
+                    c_b[0],
+                    c_o[0],
+                    A_ROW_BCAST=a_row_b,
+                    B_ROW_BCAST=b_row_b,
+                    BN=bn,
+                    IS_BOOL=is_bool,
+                    CAST_FP32=cast_fp32,
+                    A_IS_BOOL=a_is_bool,
+                    B_IS_BOOL=b_is_bool,
+                    USE_INT64=use_i64,
+                    CACHE_ST=cache_st,
+                    num_warps=warps,
+                    num_stages=1,
+                )
+                return output
+            # B2: Branch-free col-broadcast (A[M,1]*B[M,N] or B[M,1]*A[M,N]) with M on grid axis 0
+            if (
+                ((a_col_b and not b_col_b and not b_row_b and c_b[1] == 1)
+                 or (b_col_b and not a_col_b and not a_row_b and c_a[1] == 1))
+                and c_o[1] == 1
+                and n <= 128
+                and m >= 1024
+            ):
+                if b_col_b:
+                    a, b = b, a
+                    c_a, c_b = c_b, c_a
+                    a_is_bool, b_is_bool = b_is_bool, a_is_bool
+                _mul_2d_colbcast_kernel[(triton.cdiv(m, bm), triton.cdiv(n, bn))](
+                    a,
+                    b,
+                    output,
+                    m,
+                    n,
+                    c_a[0],
+                    c_b[0],
+                    c_o[0],
+                    BM=bm,
+                    BN=bn,
+                    IS_BOOL=is_bool,
+                    CAST_FP32=cast_fp32,
+                    A_IS_BOOL=a_is_bool,
+                    B_IS_BOOL=b_is_bool,
+                    USE_INT64=use_i64,
+                    CACHE_ST=cache_st,
+                    num_warps=warps,
+                    num_stages=1,
+                )
+                return output
             grid = (triton.cdiv(n, bn), triton.cdiv(m, bm))
             _mul_2d_tiled_kernel[grid](
                 a,
@@ -1771,6 +2413,7 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
                 A_IS_BOOL=a_is_bool,
                 B_IS_BOOL=b_is_bool,
                 USE_INT64=use_i64,
+                CACHE_ST=cache_st,
                 num_warps=warps,
                 num_stages=1,
             )
@@ -1779,10 +2422,10 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
         # --- Path C: Collapsed 3D ---
         if ndim == 3:
             d0, d1, d2 = c_sh
-            # C1: Genuine 2D Batched Outer Product [B, M, 1] * [B, 1, N] (M >= 32 and N >= 32)
+            # C1: Genuine 2D Batched Outer Product [B, M, 1] * [B, 1, N] (M >= 32 and N >= 16)
             if (
                 d1 >= 32
-                and d2 >= 32
+                and d2 >= 16
                 and d0 <= 65535
                 and ((c_a[2] == 0 and c_b[1] == 0) or (c_b[2] == 0 and c_a[1] == 0))
             ):
@@ -1793,12 +2436,12 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
                     a, b, output, c_sh, c_a, c_b, c_o, use_int64=use_i64
                 )
 
-            # C1b: 3D Batched Outer Product with small inner dim (2 <= d2 < 32, contiguous out)
+            # C1b: 3D Batched Outer Product with tiny inner dim (2 <= d2 < 16, contiguous out)
             if (
                 not use_i64
                 and d0 >= 256
                 and d1 >= 16
-                and 2 <= d2 < 32
+                and 2 <= d2 < 16
                 and n_elements >= 500000
                 and c_o == (d1 * d2, d2, 1)
                 and ((c_a[2] == 0 and c_b[1] == 0) or (c_b[2] == 0 and c_a[1] == 0))
@@ -1854,6 +2497,36 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
                     a, b = b, a
                     c_a, c_b = c_b, c_a
                     a_is_bool, b_is_bool = b_is_bool, a_is_bool
+                if (
+                    c_a[1] == d2
+                    and c_o[1] == d2
+                    and (d2 & (d2 - 1)) != 0
+                    and d1 * d2 >= 2048
+                ):
+                    n_slice = d1 * d2
+                    d2_mul, d2_sh = _umulhi_magic_u32(d2)
+                    blk = 1024 if n_slice >= 4096 else 512
+                    _mul_3d_bcast1_flat_kernel[(triton.cdiv(n_slice, blk), d0)](
+                        a,
+                        b,
+                        output,
+                        n_slice,
+                        d2,
+                        d2_mul,
+                        d2_sh,
+                        c_a[0],
+                        c_b[0],
+                        c_o[0],
+                        BLOCK=blk,
+                        IS_BOOL=is_bool,
+                        CAST_FP32=cast_fp32,
+                        A_IS_BOOL=a_is_bool,
+                        B_IS_BOOL=b_is_bool,
+                        CACHE_ST=".cs" if n_elements >= 524288 else "",
+                        num_warps=4,
+                        num_stages=1,
+                    )
+                    return output
                 bm, bn = 32, triton.next_power_of_2(d2)
                 _mul_3d_bcast1_tile_kernel[(triton.cdiv(d1, bm), d0)](
                     a,
@@ -1879,11 +2552,43 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
                 return output
 
             # C2: Small or unaligned inner dim (d2 < 32, or d2 < 64 with d2 % 32 != 0):
-            # zero-div magic-multiply 1D flat (100% lane utilization, coalesced stores!)
+            # zero-div single-wave64 row kernel for tiny tensors, magic-multiply 1D flat otherwise
             if not use_i64 and (d2 < 32 or (d2 < 64 and d2 % 32 != 0)):
+                if n_elements <= 1024 and d0 * d1 <= 64 and d2 <= 64:
+                    bn = max(16, triton.next_power_of_2(d2))
+                    _mul_3d_tiny_row_kernel[(d1, d0)](
+                        a,
+                        b,
+                        output,
+                        d2,
+                        c_a[0],
+                        c_a[1],
+                        c_a[2],
+                        c_b[0],
+                        c_b[1],
+                        c_b[2],
+                        c_o[0],
+                        c_o[1],
+                        c_o[2],
+                        A_INNER_UNIT=c_a[2] == 1,
+                        B_INNER_UNIT=c_b[2] == 1,
+                        O_INNER_UNIT=c_o[2] == 1,
+                        BN=bn,
+                        IS_BOOL=is_bool,
+                        CAST_FP32=cast_fp32,
+                        A_IS_BOOL=a_is_bool,
+                        B_IS_BOOL=b_is_bool,
+                        num_warps=1,
+                        num_stages=1,
+                    )
+                    return output
                 d1_mul, d1_sh = _magic_u32(d1)
                 d2_mul, d2_sh = _magic_u32(d2)
-                blk = 1024 if (n_elements >= 1000000 and d2 <= 8) else 512
+                if n_elements <= 1024:
+                    blk, warps = 128, 1
+                else:
+                    blk = 1024 if (n_elements >= 1000000 and d2 <= 8) else 512
+                    warps = 4
                 _mul_3d_magic_kernel[(triton.cdiv(n_elements, blk),)](
                     a,
                     b,
@@ -1910,7 +2615,69 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
                     CAST_FP32=cast_fp32,
                     A_IS_BOOL=a_is_bool,
                     B_IS_BOOL=b_is_bool,
-                    num_warps=4,
+                    num_warps=warps,
+                    num_stages=1,
+                )
+                return output
+
+            # C3a: Zero-division 3D grid kernel (d0 <= 65535, coalesced inner dim >= 32)
+            if d0 <= 65535 and c_o[2] == 1:
+                a_col_b = c_a[2] == 0
+                a_row_b = c_a[1] == 0 and not a_col_b
+                b_col_b = c_b[2] == 0
+                b_row_b = c_b[1] == 0 and not b_col_b
+                has_bcast = a_col_b or a_row_b or b_col_b or b_row_b
+                is_half = out_dtype in (torch.bfloat16, torch.float16)
+                if d2 >= 2048:
+                    bm, bn, warps = 1, 1024, 4
+                elif d2 >= 256:
+                    bn = 512
+                    if d1 <= 8 and (has_bcast or is_half):
+                        bm = max(1, triton.next_power_of_2(d1))
+                    elif d1 <= 4:
+                        bm = max(1, triton.next_power_of_2(d1))
+                    else:
+                        bm = 4 if is_half else 2
+                    warps = 4
+                elif d2 >= 128:
+                    bm, bn, warps = min(8, max(1, triton.next_power_of_2(d1))), 128, 4
+                elif d2 >= 64:
+                    bm, bn, warps = min(16, max(1, triton.next_power_of_2(d1))), 64, 4
+                else:
+                    bm, bn, warps = min(32, max(1, triton.next_power_of_2(d1))), 32, 4
+                grid = (triton.cdiv(d2, bn), triton.cdiv(d1, bm), d0)
+                cache_st = ".cs" if n_elements >= 524288 else ""
+                _mul_3d_grid_kernel[grid](
+                    a,
+                    b,
+                    output,
+                    d1,
+                    d2,
+                    c_a[0],
+                    c_a[1],
+                    c_a[2],
+                    c_b[0],
+                    c_b[1],
+                    c_b[2],
+                    c_o[0],
+                    c_o[1],
+                    c_o[2],
+                    A_ROW_BCAST=a_row_b,
+                    A_COL_BCAST=a_col_b,
+                    A_INNER_UNIT=c_a[2] == 1,
+                    B_ROW_BCAST=b_row_b,
+                    B_COL_BCAST=b_col_b,
+                    B_INNER_UNIT=c_b[2] == 1,
+                    O_INNER_UNIT=True,
+                    BM=bm,
+                    BN=bn,
+                    IS_BOOL=is_bool,
+                    CAST_FP32=cast_fp32,
+                    A_IS_BOOL=a_is_bool,
+                    B_IS_BOOL=b_is_bool,
+                    USE_INT64=use_i64,
+                    CACHE_ST=cache_st,
+                    num_warps=warps,
                     num_stages=1,
                 )
                 return output
