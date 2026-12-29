@@ -706,6 +706,118 @@ def _add_1d_scalar_ptr_kernel(
 
 
 @triton.jit
+def _add_1d_mixed_kernel(
+    A,
+    B,
+    O,
+    N,
+    ALPHA: tl.constexpr,
+    ALPHA_ONE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CACHE_LD: tl.constexpr,
+    CACHE_ST: tl.constexpr,
+    USE_INT64: tl.constexpr,
+):
+    """Peeled 128-bit coalesced 1D contiguous mixed-dtype add (fused fp32 promotion)."""
+    pid = tl.program_id(0)
+    if USE_INT64:
+        base = pid.to(tl.int64) * BLOCK
+        offs = base + tl.arange(0, BLOCK).to(tl.int64)
+    else:
+        base = pid * BLOCK
+        offs = base + tl.arange(0, BLOCK)
+    out_ty: tl.constexpr = O.dtype.element_ty
+    if base + BLOCK <= N:
+        tl.multiple_of(offs, 8)
+        if CACHE_LD != "":
+            av = tl.load(A + offs, cache_modifier=CACHE_LD).to(tl.float32)
+            bv = tl.load(B + offs, cache_modifier=CACHE_LD).to(tl.float32)
+        else:
+            av = tl.load(A + offs).to(tl.float32)
+            bv = tl.load(B + offs).to(tl.float32)
+        res = (av + bv if ALPHA_ONE else av + bv * ALPHA).to(out_ty)
+        if CACHE_ST != "":
+            tl.store(O + offs, res, cache_modifier=CACHE_ST)
+        else:
+            tl.store(O + offs, res)
+    else:
+        m = offs < N
+        av = tl.load(A + offs, mask=m, other=0.0).to(tl.float32)
+        bv = tl.load(B + offs, mask=m, other=0.0).to(tl.float32)
+        res = (av + bv if ALPHA_ONE else av + bv * ALPHA).to(out_ty)
+        tl.store(O + offs, res, mask=m)
+
+
+@triton.jit
+def _add_2d_row_bcast_tile_kernel(
+    X,
+    V,
+    O,
+    R,
+    C,
+    ALPHA: tl.constexpr,
+    ALPHA_ONE: tl.constexpr,
+    A_BCAST: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    CACHE_LD: tl.constexpr,
+    CACHE_ST: tl.constexpr,
+    USE_INT64: tl.constexpr,
+):
+    """Parallel 2D tile row-broadcast add: coalesced V load reused across BM rows in parallel."""
+    pc = tl.program_id(0)
+    pr = tl.program_id(1)
+    c = pc * BN + tl.arange(0, BN)
+    r = pr * BM + tl.arange(0, BM)
+    full_c = (pc + 1) * BN <= C
+    full_r = (pr + 1) * BM <= R
+    if USE_INT64:
+        c_i = c.to(tl.int64)
+        r_i = r.to(tl.int64)
+        c_stride = C.to(tl.int64)
+    else:
+        c_i = c
+        r_i = r
+        c_stride = C
+    out_ty: tl.constexpr = O.dtype.element_ty
+    comp: tl.constexpr = (
+        tl.float32 if (out_ty == tl.bfloat16 or out_ty == tl.float16) else out_ty
+    )
+    if full_c and full_r:
+        v = tl.load(V + c_i).to(comp)
+        if not A_BCAST and not ALPHA_ONE:
+            v = v * ALPHA
+        off = r_i[:, None] * c_stride + c_i[None, :]
+        x = (
+            tl.load(X + off, cache_modifier=CACHE_LD)
+            if CACHE_LD != ""
+            else tl.load(X + off)
+        ).to(comp)
+        if A_BCAST:
+            res = (v[None, :] + (x if ALPHA_ONE else x * ALPHA)).to(out_ty)
+        else:
+            res = (x + v[None, :]).to(out_ty)
+        if CACHE_ST != "":
+            tl.store(O + off, res, cache_modifier=CACHE_ST)
+        else:
+            tl.store(O + off, res)
+    else:
+        mc = c < C
+        mr = r < R
+        v = tl.load(V + c_i, mask=mc, other=0).to(comp)
+        if not A_BCAST and not ALPHA_ONE:
+            v = v * ALPHA
+        off = r_i[:, None] * c_stride + c_i[None, :]
+        m = mr[:, None] & mc[None, :]
+        x = tl.load(X + off, mask=m, other=0).to(comp)
+        if A_BCAST:
+            res = (v[None, :] + (x if ALPHA_ONE else x * ALPHA)).to(out_ty)
+        else:
+            res = (x + v[None, :]).to(out_ty)
+        tl.store(O + off, res, mask=m)
+
+
+@triton.jit
 def _add_1d_row_bcast_magic_kernel(
     x_ptr,
     v_ptr,
@@ -718,35 +830,160 @@ def _add_1d_row_bcast_magic_kernel(
     ALPHA_ONE: tl.constexpr,
     A_BCAST: tl.constexpr,
     BLOCK: tl.constexpr,
+    CACHE_LD: tl.constexpr = "",
+    CACHE_ST: tl.constexpr = "",
 ):
-    """Flat 128-bit coalesced X/Out + L1-cached V[idx % cols] via Granlund-Montgomery umulhi."""
+    """Flat 128-bit coalesced X/Out + L1/L2-cached V[idx % cols] via Granlund-Montgomery umulhi."""
     base = tl.program_id(0) * BLOCK
     idx = base + tl.arange(0, BLOCK)
     u = idx.to(tl.uint32)
     t1 = tl.umulhi(u, col_mul.to(tl.uint32))
     q = (((u - t1) >> 1) + t1) >> (col_sh - 1)
     col = idx - q.to(tl.int32) * cols
+    out_ty: tl.constexpr = out_ptr.dtype.element_ty
+    compute: tl.constexpr = (
+        tl.float32 if (out_ty == tl.bfloat16 or out_ty == tl.float16) else out_ty
+    )
     if base + BLOCK <= n_elements:
-        xv = tl.load(x_ptr + idx)
-        vv = tl.load(v_ptr + col)
+        tl.multiple_of(idx, 8)
+        xv = (
+            tl.load(x_ptr + idx, cache_modifier=CACHE_LD).to(compute)
+            if CACHE_LD != ""
+            else tl.load(x_ptr + idx).to(compute)
+        )
+        vv = tl.load(v_ptr + col).to(compute)
         if ALPHA_ONE:
             res = xv + vv
         elif A_BCAST:
             res = vv + xv * ALPHA
         else:
             res = xv + vv * ALPHA
-        tl.store(out_ptr + idx, res)
+        if CACHE_ST != "":
+            tl.store(out_ptr + idx, res.to(out_ty), cache_modifier=CACHE_ST)
+        else:
+            tl.store(out_ptr + idx, res.to(out_ty))
     else:
         m = idx < n_elements
-        xv = tl.load(x_ptr + idx, mask=m)
-        vv = tl.load(v_ptr + col, mask=m)
+        xv = tl.load(x_ptr + idx, mask=m, other=0).to(compute)
+        vv = tl.load(v_ptr + col, mask=m, other=0).to(compute)
         if ALPHA_ONE:
             res = xv + vv
         elif A_BCAST:
             res = vv + xv * ALPHA
         else:
             res = xv + vv * ALPHA
-        tl.store(out_ptr + idx, res, mask=m)
+        tl.store(out_ptr + idx, res.to(out_ty), mask=m)
+
+
+@triton.jit
+def _add_trans_contig_2d_kernel(
+    T_ptr,
+    C_ptr,
+    O_ptr,
+    M,
+    N,
+    T_SN,
+    C_SM,
+    ALPHA: tl.constexpr,
+    ALPHA_ONE: tl.constexpr,
+    T_IS_B: tl.constexpr,
+    TM: tl.constexpr,
+    TN: tl.constexpr,
+    CACHE_ST: tl.constexpr,
+):
+    """Coalesced 2D add of col-major T(stride=(1, T_SN)) and row-major C(stride=(C_SM, 1))."""
+    pm = tl.program_id(0)
+    pn = tl.program_id(1)
+    m = pm * TM + tl.arange(0, TM)
+    n = pn * TN + tl.arange(0, TN)
+    full_m = (pm + 1) * TM <= M
+    full_n = (pn + 1) * TN <= N
+    out_ty: tl.constexpr = O_ptr.dtype.element_ty
+    compute: tl.constexpr = (
+        tl.float32 if (out_ty == tl.bfloat16 or out_ty == tl.float16) else out_ty
+    )
+    if full_m and full_n:
+        # Load T coalesced along m, then transpose in registers/LDS!
+        t_raw = tl.load(T_ptr + n[:, None].to(tl.int64) * T_SN + m[None, :])
+        tv = tl.trans(t_raw).to(compute)
+        cv = tl.load(C_ptr + m[:, None].to(tl.int64) * C_SM + n[None, :]).to(compute)
+        if ALPHA_ONE:
+            res = (cv + tv) if T_IS_B else (tv + cv)
+        elif T_IS_B:
+            res = cv + tv * ALPHA
+        else:
+            res = tv + cv * ALPHA
+        dst = O_ptr + m[:, None].to(tl.int64) * N + n[None, :]
+        if CACHE_ST != "":
+            tl.store(dst, res.to(out_ty), cache_modifier=CACHE_ST)
+        else:
+            tl.store(dst, res.to(out_ty))
+    else:
+        mm = m < M
+        mn = n < N
+        t_raw = tl.load(
+            T_ptr + n[:, None].to(tl.int64) * T_SN + m[None, :],
+            mask=mn[:, None] & mm[None, :],
+            other=0,
+        )
+        tv = tl.trans(t_raw).to(compute)
+        cv = tl.load(
+            C_ptr + m[:, None].to(tl.int64) * C_SM + n[None, :],
+            mask=mm[:, None] & mn[None, :],
+            other=0,
+        ).to(compute)
+        if ALPHA_ONE:
+            res = (cv + tv) if T_IS_B else (tv + cv)
+        elif T_IS_B:
+            res = cv + tv * ALPHA
+        else:
+            res = tv + cv * ALPHA
+        tl.store(
+            O_ptr + m[:, None].to(tl.int64) * N + n[None, :],
+            res.to(out_ty),
+            mask=mm[:, None] & mn[None, :],
+        )
+
+
+@triton.jit
+def _add_3d_inner_contig_kernel(
+    A,
+    B,
+    O,
+    D2,
+    a_s0,
+    a_s1,
+    b_s0,
+    b_s1,
+    o_s0,
+    o_s1,
+    ALPHA: tl.constexpr,
+    ALPHA_ONE: tl.constexpr,
+    BN: tl.constexpr,
+):
+    """Zero-div coalesced 3D add when inner dim D2 has unit stride for A, B, O."""
+    pn = tl.program_id(0)
+    d1 = tl.program_id(1).to(tl.int64)
+    d0 = tl.program_id(2).to(tl.int64)
+    cols = pn * BN + tl.arange(0, BN)
+    a_base = A + d0 * a_s0 + d1 * a_s1
+    b_base = B + d0 * b_s0 + d1 * b_s1
+    o_base = O + d0 * o_s0 + d1 * o_s1
+    out_ty: tl.constexpr = O.dtype.element_ty
+    compute: tl.constexpr = (
+        tl.float32 if (out_ty == tl.bfloat16 or out_ty == tl.float16) else out_ty
+    )
+    if (pn + 1) * BN <= D2:
+        av = tl.load(a_base + cols).to(compute)
+        bv = tl.load(b_base + cols).to(compute)
+        res = av + bv if ALPHA_ONE else av + bv * ALPHA
+        tl.store(o_base + cols, res.to(out_ty))
+    else:
+        m = cols < D2
+        av = tl.load(a_base + cols, mask=m, other=0).to(compute)
+        bv = tl.load(b_base + cols, mask=m, other=0).to(compute)
+        res = av + bv if ALPHA_ONE else av + bv * ALPHA
+        tl.store(o_base + cols, res.to(out_ty), mask=m)
 
 
 @triton.jit
@@ -797,6 +1034,52 @@ def add(a, b, *, alpha=1):
     ):
         return _generic_add(a, b, alpha=alpha)
     scalar = not isinstance(b, torch.Tensor)
+    # Fast mixed-dtype contiguous floating-point add (e.g. bf16 + fp32 -> fp32) on gfx938.
+    if (
+        not scalar
+        and isinstance(a, torch.Tensor)
+        and isinstance(b, torch.Tensor)
+        and not isinstance(alpha, bool)
+        and isinstance(alpha, (int, float))
+        and a.device == b.device
+        and a.dtype != b.dtype
+        and a.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and b.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and a.shape == b.shape
+        and a.is_contiguous()
+        and b.is_contiguous()
+        and not a.is_neg()
+        and not b.is_neg()
+        and not a._is_zerotensor()
+        and not b._is_zerotensor()
+        and a.numel() >= 4096
+        and get_hygon_arch(a.device) == "gfx938"
+    ):
+        out_dtype = torch.result_type(a, b)
+        out = torch.empty(a.shape, dtype=out_dtype, device=a.device)
+        size = a.numel()
+        use_i64 = size >= 2**30
+        blk, warps = (1024, 4) if size >= 65536 else (512, 2)
+        cld = ".cg" if size >= 262144 else ""
+        cst = ".cs" if size >= 262144 else ""
+        with torch_device_fn.device(a.device):
+            _add_1d_mixed_kernel[(triton.cdiv(size, blk),)](
+                a,
+                b,
+                out,
+                size,
+                ALPHA=alpha,
+                ALPHA_ONE=(alpha == 1),
+                BLOCK=blk,
+                CACHE_LD=cld,
+                CACHE_ST=cst,
+                USE_INT64=use_i64,
+                num_warps=warps,
+                num_stages=1,
+                enable_fp_fusion=False,
+            )
+        return out
+
     if (
         not isinstance(a, torch.Tensor)
         or a.is_complex()
@@ -826,7 +1109,7 @@ def add(a, b, *, alpha=1):
     # Fast vectorized streaming & broadcast paths on gfx938.
     if (
         not scalar
-        and a.dtype in (torch.float32, torch.int64, torch.float64)
+        and a.dtype in (torch.float32, torch.bfloat16, torch.int64, torch.float64)
         and size >= 32768
         and not a.is_neg()
         and not b.is_neg()
@@ -930,9 +1213,9 @@ def add(a, b, *, alpha=1):
                         enable_fp_fusion=False,
                     )
             return out
-        # 3. FP32 2D row-broadcast (both large-rows and small-rows e.g. 2x705565, 267x281)
+        # 3. FP32/BF16 2D row-broadcast (parallel 2D tile: coalesced V reused across BM rows)
         if (
-            a.dtype == torch.float32
+            a.dtype in (torch.float32, torch.bfloat16)
             and len(c_sh) == 2
             and c_o == (c_sh[1], 1)
             and (
@@ -943,35 +1226,22 @@ def add(a, b, *, alpha=1):
             rows, cols = c_sh
             a_bcast = c_a == (0, 1)
             x_t, v_t = (b, a) if a_bcast else (a, b)
-            if rows >= 32 and cols >= 64 and size < 1048576 and cols <= 4096 and cols % 32 != 0 and size >= 32768 and not use_i64:
+            if rows >= 2 and cols >= 2:
                 out = torch.empty(shape, dtype=a.dtype, device=a.device)
-                sh = (cols - 1).bit_length()
-                mul = ((1 << (32 + sh)) + cols - 1) // cols - (1 << 32)
-                blk = 512
+                if rows <= 2 and cols >= 1024:
+                    bm, bn = 2, 512
+                    cld = ".cg" if size >= 524288 else ""
+                    cst = ".cs" if size >= 524288 else ""
+                elif cols >= 2048:
+                    bm, bn = 4, 256
+                    cld = ".cg" if (a.dtype == torch.float32 and size >= 1048576) else ""
+                    cst = ".cs" if (a.dtype == torch.float32 and size >= 1048576) else ""
+                else:
+                    bm, bn = 16, 64
+                    cld, cst = "", ""
                 with torch_device_fn.device(a.device):
-                    _add_1d_row_bcast_magic_kernel[(triton.cdiv(size, blk),)](
-                        x_t,
-                        v_t,
-                        out,
-                        size,
-                        cols,
-                        mul,
-                        sh,
-                        ALPHA=alpha,
-                        ALPHA_ONE=alpha_one,
-                        A_BCAST=a_bcast,
-                        BLOCK=blk,
-                        num_warps=2,
-                        num_stages=1,
-                        enable_fp_fusion=False,
-                    )
-                return out
-            if rows >= 32 and cols >= 64 and size >= 1048576:
-                out = torch.empty(shape, dtype=a.dtype, device=a.device)
-                bn, warps, rows_per_cta = 256, 1, 16
-                with torch_device_fn.device(a.device):
-                    _add_2d_row_bcast_kernel[
-                        (triton.cdiv(cols, bn), triton.cdiv(rows, rows_per_cta))
+                    _add_2d_row_bcast_tile_kernel[
+                        (triton.cdiv(cols, bn), triton.cdiv(rows, bm))
                     ](
                         x_t,
                         v_t,
@@ -981,39 +1251,91 @@ def add(a, b, *, alpha=1):
                         ALPHA=alpha,
                         ALPHA_ONE=alpha_one,
                         A_BCAST=a_bcast,
+                        BM=bm,
                         BN=bn,
-                        ROWS_PER_CTA=rows_per_cta,
-                        CACHE_LD=".cg",
-                        CACHE_ST=".cs",
+                        CACHE_LD=cld,
+                        CACHE_ST=cst,
                         USE_INT64=use_i64,
-                        num_warps=warps,
+                        num_warps=4,
                         num_stages=1,
                         enable_fp_fusion=False,
                     )
                 return out
-            if 2 <= rows <= 8 and cols >= 65536 and size >= 524288:
+        # 3b. Coalesced 2D col-major + row-major add (e.g. [1, 9051, 116] transposed + contiguous)
+        if (
+            a.dtype in (torch.float32, torch.bfloat16)
+            and len(c_sh) == 2
+            and c_o == (c_sh[1], 1)
+            and c_sh[0] >= 32
+            and c_sh[1] >= 16
+        ):
+            m, n = c_sh
+            a_trans = c_a[0] == 1 and c_a[1] >= m and c_b[1] == 1 and c_b[0] >= n
+            b_trans = c_b[0] == 1 and c_b[1] >= m and c_a[1] == 1 and c_a[0] >= n
+            if a_trans or b_trans:
                 out = torch.empty(shape, dtype=a.dtype, device=a.device)
-                bn, warps = 1024, 4
+                t_ptr, c_ptr = (b, a) if b_trans else (a, b)
+                t_sn = c_b[1] if b_trans else c_a[1]
+                c_sm = c_a[0] if b_trans else c_b[0]
+                tm, tn = 32, 32
+                cst = ".cs" if size * a.element_size() >= 2 * 1024 * 1024 else ""
                 with torch_device_fn.device(a.device):
-                    _add_2d_row_bcast_kernel[(triton.cdiv(cols, bn), 1)](
-                        x_t,
-                        v_t,
+                    _add_trans_contig_2d_kernel[
+                        (triton.cdiv(m, tm), triton.cdiv(n, tn))
+                    ](
+                        t_ptr,
+                        c_ptr,
                         out,
-                        rows,
-                        cols,
+                        m,
+                        n,
+                        t_sn,
+                        c_sm,
                         ALPHA=alpha,
                         ALPHA_ONE=alpha_one,
-                        A_BCAST=a_bcast,
-                        BN=bn,
-                        ROWS_PER_CTA=rows,
-                        CACHE_LD="",
-                        CACHE_ST=".cs",
-                        USE_INT64=use_i64,
-                        num_warps=warps,
+                        T_IS_B=b_trans,
+                        TM=tm,
+                        TN=tn,
+                        CACHE_ST=cst,
+                        num_warps=4,
                         num_stages=1,
                         enable_fp_fusion=False,
                     )
                 return out
+        # 3c. Zero-div 3D inner-contiguous permuted add (e.g. [89, 3, 281])
+        if (
+            a.dtype in (torch.float32, torch.bfloat16)
+            and len(c_sh) == 3
+            and c_a[2] == 1
+            and c_b[2] == 1
+            and c_o[2] == 1
+            and c_sh[2] >= 64
+            and c_sh[0] <= 65535
+            and c_sh[1] <= 65535
+        ):
+            d0, d1, d2 = c_sh
+            out = torch.empty(shape, dtype=a.dtype, device=a.device)
+            bn = 256 if d2 <= 256 else 512
+            warps = 2 if bn <= 256 else 4
+            with torch_device_fn.device(a.device):
+                _add_3d_inner_contig_kernel[(triton.cdiv(d2, bn), d1, d0)](
+                    a,
+                    b,
+                    out,
+                    d2,
+                    c_a[0],
+                    c_a[1],
+                    c_b[0],
+                    c_b[1],
+                    c_o[0],
+                    c_o[1],
+                    ALPHA=alpha,
+                    ALPHA_ONE=alpha_one,
+                    BN=bn,
+                    num_warps=warps,
+                    num_stages=1,
+                    enable_fp_fusion=False,
+                )
+            return out
         # 4. FP32 transposed-A + row-broadcast-B (coalesced transpose load + VGPR vector reuse)
         if (
             a.dtype == torch.float32

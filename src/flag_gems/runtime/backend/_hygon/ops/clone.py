@@ -9,8 +9,56 @@ import triton.language as tl
 from flag_gems.ops.clone import _is_fake_or_meta
 from flag_gems.ops.clone import clone as _generic_clone
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry
 
 from .copy import _merge_contiguous
+
+
+@libentry()
+@triton.jit
+def _copy_tiled_transpose(
+    X,
+    Y,
+    ROWS,
+    COLS,
+    BATCH_STRIDE,
+    COL_STRIDE,
+    TILE_R: tl.constexpr,
+    TILE_C: tl.constexpr,
+    CACHE_ST: tl.constexpr,
+):
+    """Coalesced 2D/batched transpose X[b, r, c] (stride=(BS, 1, CS)) -> Y[b, r, c] contiguous."""
+    pid_r = tl.program_id(0)
+    pid_c = tl.program_id(1)
+    batch = tl.program_id(2).to(tl.int64)
+    r = pid_r * TILE_R + tl.arange(0, TILE_R)
+    c = pid_c * TILE_C + tl.arange(0, TILE_C)
+    x_base = X + batch * BATCH_STRIDE
+    y_base = Y + batch * (ROWS.to(tl.int64) * COLS.to(tl.int64))
+    full_r = (pid_r + 1) * TILE_R <= ROWS
+    full_c = (pid_c + 1) * TILE_C <= COLS
+    if full_r and full_c:
+        tile = tl.load(x_base + c[:, None].to(tl.int64) * COL_STRIDE + r[None, :])
+        out = tl.trans(tile)
+        dst = y_base + r[:, None].to(tl.int64) * COLS + c[None, :]
+        if CACHE_ST != "":
+            tl.store(dst, out, cache_modifier=CACHE_ST)
+        else:
+            tl.store(dst, out)
+    else:
+        mr = r < ROWS
+        mc = c < COLS
+        tile = tl.load(
+            x_base + c[:, None].to(tl.int64) * COL_STRIDE + r[None, :],
+            mask=mc[:, None] & mr[None, :],
+            other=0,
+        )
+        out = tl.trans(tile)
+        tl.store(
+            y_base + r[:, None].to(tl.int64) * COLS + c[None, :],
+            out,
+            mask=mr[:, None] & mc[None, :],
+        )
 
 
 @triton.jit
@@ -214,31 +262,60 @@ def _transpose_plan(inp):
             and strides == [group, rows * group, 1]
         ):
             return ("groups", rows, cols, group)
+    if len(sizes) == 2:
+        rows, cols = sizes
+        row_stride, col_stride = strides
+        if row_stride == 1 and col_stride >= rows and rows >= 16 and cols >= 16:
+            return ("tiled2d", 1, rows, cols, 0, col_stride)
+        return None
     if len(sizes) != 3:
         return None
     batches, rows, cols = sizes
     batch_stride, row_stride, col_stride = strides
-    if row_stride != 1 or col_stride != rows:
+    if row_stride != 1 or col_stride < rows:
         return None
     if (
-        3 <= rows <= 8
+        col_stride == rows
+        and 3 <= rows <= 8
         and cols % 128 == 0
         and batch_stride > rows * cols
         and batches <= 65535
         and inp.numel() >= 2**20
     ):
         return ("padded", batches, rows, cols, batch_stride)
-    if batch_stride == rows * cols and inp.numel() >= 2**20:
+    if col_stride == rows and batch_stride == rows * cols and inp.numel() >= 2**20:
         if rows == 128 and 3 <= cols <= 7:
             return ("narrow", batches, rows, cols)
         if min(rows, cols) < 16:
             return ("groups", rows, cols, 1)
         if rows % 16 == 0 and 64 <= cols < 128 and batches <= 65535:
             return ("batched", batches, rows, cols, batch_stride)
+    if rows >= 16 and cols >= 16 and batches <= 65535:
+        return ("tiled2d", batches, rows, cols, batch_stride, col_stride)
     return None
 
 
 def _launch_transpose(inp, out, plan):
+    if plan[0] == "tiled2d":
+        _, batches, rows, cols, batch_stride, col_stride = plan
+        tile_r, tile_c, warps = (16, 16, 2)
+        nbytes = inp.numel() * inp.element_size()
+        cst = ".cs" if nbytes >= 2 * 1024 * 1024 else ""
+        grid = (triton.cdiv(rows, tile_r), triton.cdiv(cols, tile_c), batches)
+        _copy_tiled_transpose[grid](
+            inp,
+            out,
+            rows,
+            cols,
+            batch_stride,
+            col_stride,
+            TILE_R=tile_r,
+            TILE_C=tile_c,
+            CACHE_ST=cst,
+            num_warps=warps,
+            num_stages=1,
+        )
+        return
     if plan[0] == "narrow":
         _, batches, rows, cols = plan
         _copy_narrow_transpose[(batches,)](
@@ -388,7 +465,7 @@ def clone(inp, memory_format=None):
     ):
         size = inp.numel()
         if (
-            65536 <= size < 2**31 - 1024
+            4096 <= size < 2**31 - 1024
             and inp.layout == torch.strided
             and inp.device.type in ("cuda", "flagos")
             and not _is_fake_or_meta(inp)

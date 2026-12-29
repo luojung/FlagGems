@@ -79,6 +79,175 @@ def _pack_batch_inner_fp32(t):
 
 
 @triton.jit
+def _pack_ab_batch_inner_fp32_kernel(
+    A,
+    B,
+    PA,
+    PB,
+    BATCH,
+    PA_P: tl.constexpr,
+    PB_P: tl.constexpr,
+    BB: tl.constexpr,
+    TP: tl.constexpr,
+):
+    """Single-launch coalesced 2D transpose of BOTH batch-innermost A[PA_P, B] and B[PB_P, B] -> [B, P]."""
+    pb = tl.program_id(0)
+    pp = tl.program_id(1)
+    which = tl.program_id(2)
+    rb = pb * BB + tl.arange(0, BB)
+    rp = pp * TP + tl.arange(0, TP)
+    mb = rb < BATCH
+    if which == 0:
+        mp = rp < PA_P
+        vals = tl.load(
+            A + rp[:, None].to(tl.int64) * BATCH + rb[None, :],
+            mask=mp[:, None] & mb[None, :],
+            other=0.0,
+        )
+        tl.store(
+            PA + rb[:, None].to(tl.int64) * PA_P + rp[None, :],
+            tl.trans(vals),
+            mask=mb[:, None] & mp[None, :],
+        )
+    else:
+        mp = rp < PB_P
+        vals = tl.load(
+            B + rp[:, None].to(tl.int64) * BATCH + rb[None, :],
+            mask=mp[:, None] & mb[None, :],
+            other=0.0,
+        )
+        tl.store(
+            PB + rb[:, None].to(tl.int64) * PB_P + rp[None, :],
+            tl.trans(vals),
+            mask=mb[:, None] & mp[None, :],
+        )
+
+
+@triton.jit
+def _bmm_small_packed_fp32_kernel(
+    PA,
+    PB,
+    C,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    A_ROW_CONTIG: tl.constexpr,
+    B_ROW_CONTIG: tl.constexpr,
+):
+    """Single-K-tile FP32 MMAC BMM on packed [B, M, K] / [B, K, M] and [B, K, N] / [B, N, K] (M,N,K <= 32)."""
+    b = tl.program_id(0).to(tl.int64)
+    rm = tl.arange(0, BM)
+    rn = tl.arange(0, BN)
+    rk = tl.arange(0, BK)
+    mm = rm < M
+    mn = rn < N
+    mk = rk < K
+    if A_ROW_CONTIG:
+        a = tl.load(
+            PA + b * (M * K) + rm[:, None] * K + rk[None, :],
+            mask=mm[:, None] & mk[None, :],
+            other=0.0,
+        )
+    else:
+        a = tl.trans(
+            tl.load(
+                PA + b * (M * K) + rk[:, None] * M + rm[None, :],
+                mask=mk[:, None] & mm[None, :],
+                other=0.0,
+            )
+        )
+    if B_ROW_CONTIG:
+        b_mat = tl.load(
+            PB + b * (K * N) + rk[:, None] * N + rn[None, :],
+            mask=mk[:, None] & mn[None, :],
+            other=0.0,
+        )
+    else:
+        b_mat = tl.trans(
+            tl.load(
+                PB + b * (K * N) + rn[:, None] * K + rk[None, :],
+                mask=mn[:, None] & mk[None, :],
+                other=0.0,
+            )
+        )
+    c = tl.dot(a, b_mat, input_precision="ieee")
+    tl.store(
+        C + b * (M * N) + rm[:, None] * N + rn[None, :],
+        c,
+        mask=mm[:, None] & mn[None, :],
+    )
+
+
+def try_small_batch_inner_fp32_bmm(a, b):
+    """Fused dual-operand pack + single-K MMAC for batch-innermost small FP32 BMM (16 <= M,N,K <= 32)."""
+    if a.dtype != torch.float32 or b.dtype != torch.float32:
+        return None
+    if a.ndim != 3 or b.ndim != 3 or a.device != b.device:
+        return None
+    batch, m, k = a.shape
+    n = b.shape[2]
+    if (
+        b.shape[:2] != (batch, k)
+        or batch < 32
+        or not (16 <= m <= 32 and 16 <= n <= 32 and 16 <= k <= 32)
+        or a.is_neg()
+        or b.is_neg()
+        or a._is_zerotensor()
+        or b._is_zerotensor()
+    ):
+        return None
+    if not (_is_packable_batch_inner(a) and _is_packable_batch_inner(b)):
+        return None
+    with torch_device_fn.device(a.device):
+        if get_hygon_arch(a.device) != "gfx938":
+            return None
+        pa_p = m * k
+        pb_p = k * n
+        ws = torch.empty((batch * (pa_p + pb_p),), dtype=torch.float32, device=a.device)
+        pa = ws[: batch * pa_p]
+        pb = ws[batch * pa_p :]
+        max_p = max(pa_p, pb_p)
+        bb, tp = 16, 64
+        _pack_ab_batch_inner_fp32_kernel[
+            (triton.cdiv(batch, bb), triton.cdiv(max_p, tp), 2)
+        ](
+            a,
+            b,
+            pa,
+            pb,
+            batch,
+            PA_P=pa_p,
+            PB_P=pb_p,
+            BB=bb,
+            TP=tp,
+            num_warps=4,
+            num_stages=1,
+        )
+        out = torch.empty((batch, m, n), dtype=torch.float32, device=a.device)
+        _bmm_small_packed_fp32_kernel[(batch,)](
+            pa,
+            pb,
+            out,
+            M=m,
+            N=n,
+            K=k,
+            BM=triton.next_power_of_2(m),
+            BN=triton.next_power_of_2(n),
+            BK=triton.next_power_of_2(k),
+            A_ROW_CONTIG=(a.stride(2) == batch),
+            B_ROW_CONTIG=(b.stride(2) == batch),
+            num_warps=2,
+            num_stages=1,
+            matrix_instr_nonkdim=16,
+            kpack=1,
+        )
+        return out
+
+
+@triton.jit
 def _strided_fp32_bmm_kernel(
     A,
     B,

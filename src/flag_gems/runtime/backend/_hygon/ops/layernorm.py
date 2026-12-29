@@ -774,6 +774,107 @@ def _strided_row_layer_norm(
     tl.store(Rstd + row, rstd)
 
 
+@libentry()
+@triton.jit(do_not_specialize=["eps"])
+def _row_1d_layer_norm_fp32(
+    X,
+    W,
+    B,
+    Y,
+    Mean,
+    Rstd,
+    eps,
+    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    MOMENTS_VAR_SCALE: tl.constexpr,
+):
+    """Single-wave64 1D-row FP32 LayerNorm (pure DPP reduction, zero LDS/barrier, FP64 ill-conditioned guard)."""
+    row = tl.program_id(0)
+    col = tl.arange(0, BLOCK_N)
+    cm = col < N
+    x = tl.load(X + row * N + col, cm, other=0.0).to(tl.float32)
+    mean = tl.sum(x, 0) / N
+    centered = x - mean
+    variance = tl.sum(tl.where(cm, centered * centered, 0.0), 0) / N
+    refine = (
+        (variance < mean * mean * MOMENTS_VAR_SCALE)
+        | (variance != variance)
+        | (tl.abs(mean) == float("inf"))
+    )
+    if refine:
+        # Sterbenz-exact shifted two-pass moments in FP32 (eliminates catastrophic cancellation
+        # when |mean| >> std without FP64 reduction or scalar loops).
+        x0 = tl.load(X + row * N).to(tl.float32)
+        dx = tl.where(cm, x - x0, 0.0)
+        dm = tl.sum(dx, 0) / N
+        centered = tl.where(cm, dx - dm, 0.0)
+        mean = x0 + dm
+        variance = tl.sum(centered * centered, 0) / N
+    rstd = tl.math.rsqrt(variance + eps)
+    out = centered * rstd
+    if W is not None:
+        out *= tl.load(W + col, cm, other=1.0)
+    if B is not None:
+        out += tl.load(B + col, cm, other=0.0)
+    tl.store(Y + row * N + col, out, cm)
+    tl.store(Mean + row, mean)
+    tl.store(Rstd + row, rstd)
+
+
+def _can_use_row_1d_fp32(input, normalized_shape, weight, bias):
+    if (
+        not _HYGON
+        or input.dtype != torch.float32
+        or input.device.type not in ("cuda", "flagos", "privateuseone")
+        or len(normalized_shape) != 1
+        or input.ndim < 1
+        or input.shape[-1] != normalized_shape[0]
+        or not input.is_contiguous()
+        or not 1 <= normalized_shape[0] <= 512
+        or not 0 < input.numel() < 2**31
+        or input.is_neg()
+    ):
+        return False
+    n = normalized_shape[0]
+    m = input.numel() // n
+    if m >= 1024:
+        return False
+    for affine in (weight, bias):
+        if affine is not None and (
+            affine.shape != (n,)
+            or affine.stride(0) != 1
+            or affine.dtype != torch.float32
+            or affine.device != input.device
+            or affine.is_neg()
+        ):
+            return False
+    return True
+
+
+def _launch_row_1d_fp32(input, normalized_shape, weight, bias, eps):
+    n = normalized_shape[0]
+    m = input.numel() // n
+    block_n = max(16, triton.next_power_of_2(n))
+    out, mean, rstd = ALLOCATE_1D(input)
+    with torch_device_fn.device(input.device):
+        _row_1d_layer_norm_fp32[(m,)](
+            input,
+            weight,
+            bias,
+            out,
+            mean,
+            rstd,
+            eps,
+            N=n,
+            BLOCK_N=block_n,
+            MOMENTS_VAR_SCALE=_FP32_MOMENTS_VAR_SCALE,
+            num_warps=1,
+            num_stages=1,
+            enable_fp_fusion=False,
+        )
+    return out, mean, rstd
+
+
 @triton.jit(do_not_specialize=["eps"])
 def _tiled_layer_norm_fp32(
     X,
@@ -1002,6 +1103,9 @@ def native_layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5)
     ):
         return _generic_native(input, normalized_shape, weight, bias, eps)
     if input.dtype == torch.float32:
+        if _can_use_row_1d_fp32(input, normalized_shape, weight, bias):
+            logger.debug("GEMS_HYGON LAYERNORM_ROW_1D_FP32")
+            return _launch_row_1d_fp32(input, normalized_shape, weight, bias, eps)
         config = _fp32_tile_config(input, normalized_shape, weight, bias)
         if config is None:
             return _generic_native(input, normalized_shape, weight, bias, eps)

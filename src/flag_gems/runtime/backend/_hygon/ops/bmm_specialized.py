@@ -14,7 +14,7 @@ from . import sfno, sfno_fp32, sfno_tiled
 from .bmm import bmm as _upstream_bmm
 from .bmm import bmm_out as _upstream_bmm_out
 from .bmm.bmm import _validate_inputs
-from .bmm.strided_fp32 import try_strided_fp32_bmm
+from .bmm.strided_fp32 import try_small_batch_inner_fp32_bmm, try_strided_fp32_bmm
 from .mm import mm
 
 
@@ -791,6 +791,9 @@ def _bmm_specialized_forward(a, b):
         out = sfno.extension_bmm(a, b)
         if out is not None:
             return out
+    result = try_small_batch_inner_fp32_bmm(a, b)
+    if result is not None:
+        return result
     if _use_reduction(a, b) or _use_short_matrix(a, b):
         assert (
             a.shape[0] == b.shape[0] and a.shape[2] == b.shape[1]
